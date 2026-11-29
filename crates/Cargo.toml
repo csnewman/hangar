@@ -1,5 +1,7 @@
 [workspace]
 resolver = "3"
+# hangar-krun is a workspace of its own, around libkrun's.
+exclude = ["krun"]
 members = ["agent", "api", "app", "cli", "erofs", "ext4", "ghostty", "hub", "images", "layercheck", "nfs", "openapi", "proto", "proxmox", "server", "suite", "vm", "worker"]
 
 [workspace.package]

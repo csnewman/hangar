@@ -17,10 +17,11 @@
 # Both are libkrun 2.0 to be, from the hangar branch of Hangar's fork
 # (krunRepo, pinned at krunHangar): libkrun's main with Hangar's changes merged
 # in while upstream reviews them, each on a branch of its own in the fork.
-# They are huge pages for guest RAM, surfaceless EGL, disks served in parallel,
-# on a queue per vCPU and through io_uring for raw images, virtio-pci on arm64
-# and x86_64 with queue notifications by ioeventfd and MSI-X, snapshots,
-# virtio-mem, and on the Mac shared memory blobs mapped into the guest. Both
+# They are disks served in parallel, on a queue per vCPU and through io_uring
+# for raw images, virtio-pci on arm64 and x86_64 with queue notifications by
+# ioeventfd and MSI-X delivered by KVM (a vector for each disk queue),
+# snapshots, virtio-mem, unix sockets written without blocking, and on the
+# Mac shared memory blobs mapped into the guest. Both
 # link Hangar's virglrenderer (gpu/virglrenderer/build.sh), as hangar-gpu
 # does: the Lima VM's own, and on the Mac one built here, Venus alone.
 #
@@ -46,7 +47,7 @@
 # Lima VM sees at the same path, and link it through crates/krun/libkrun.
 set -eu
 krunRepo=https://github.com/csnewman/libkrun.git
-krunHangar=834e432790aacfa812c03f2befc96c388b490fe9
+krunHangar=63b46fbd56b9c1283980028ffc5f415eb7e45567
 repo=$(cd "$(dirname "$0")/.." && pwd)
 if [ "${1:-}" = linux ]; then
     exec limactl shell hangar sh "$repo/dev/krun-build.sh" in-vm "${2:-}"

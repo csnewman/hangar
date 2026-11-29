@@ -3,6 +3,8 @@
 # at its pin and link here as libkrun/, which the rest of crates/ must
 # build without.
 [workspace]
+# libkrun is a workspace of its own, which its crates inherit from.
+exclude = ["libkrun"]
 
 [package]
 name = "hangar-krun"
