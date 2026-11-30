@@ -20,7 +20,7 @@ impl Editor {
         Editor {
             id,
             text: Rope::from_str(&auth.text().to_string()),
-            sync: DocSync::new(id, auth.version()),
+            sync: DocSync::new(id, auth.version(), &auth.text().to_string()),
         }
     }
 
@@ -183,6 +183,82 @@ fn the_apps_own_edits_are_known_by_the_text_they_leave() {
     // An edit told late passes over the ones before it.
     assert!(e.take(&Rope::from("ab")));
     assert!(!e.take(&Rope::from("a")));
+}
+
+/// The service started over, the file changed meanwhile: its text is put
+/// into the editor as another's change, and nothing is sent back.
+#[test]
+fn starting_over_takes_the_services_text() {
+    let auth = authority("one\ntwo\n");
+    let mut a = Editor::open("a", &auth);
+    let mut again = authority("zero\none\ntwo\nthree\n");
+    let change = a
+        .sync
+        .restart("a2", again.version(), &again.text().to_string(), &a.text)
+        .unwrap()
+        .expect("a change to the editor");
+    apply(&change, &mut a.text);
+    assert_eq!(a.text.to_string(), "zero\none\ntwo\nthree\n");
+    assert!(a.sync.pending().is_empty(), "nothing of the user's to send");
+    assert_eq!(a.sync.id(), "a2");
+
+    // And it carries on in the new document.
+    a.id = "a2";
+    a.edit(0, 0, "// ", Instant::now());
+    a.push(&mut again);
+    a.pull(&again);
+    assert_eq!(again.text().to_string(), "// zero\none\ntwo\nthree\n");
+    assert_eq!(a.text.to_string(), again.text().to_string());
+}
+
+/// What the user typed and the service did not confirm is carried onto
+/// the text it has afresh, beside what changed there meanwhile.
+#[test]
+fn starting_over_keeps_what_was_typed() {
+    let mut auth = authority("one\ntwo\n");
+    let (mut a, mut b) = (Editor::open("a", &auth), Editor::open("b", &auth));
+    b.edit(0, 0, "zero\n", Instant::now());
+    b.push(&mut auth);
+    a.pull(&auth);
+    assert_eq!(a.text.to_string(), "zero\none\ntwo\n");
+    // Typed, never confirmed; the file meanwhile gains a line.
+    a.edit(8, 0, "!", Instant::now());
+    let mut again = authority("zero\none\ntwo\nthree\n");
+    let change = a
+        .sync
+        .restart("a2", again.version(), &again.text().to_string(), &a.text)
+        .unwrap()
+        .expect("a change to the editor");
+    apply(&change, &mut a.text);
+    assert_eq!(a.text.to_string(), "zero\none!\ntwo\nthree\n");
+    a.id = "a2";
+    a.push(&mut again);
+    a.pull(&again);
+    assert_eq!(again.text().to_string(), "zero\none!\ntwo\nthree\n");
+    assert!(a.sync.pending().is_empty());
+
+    // The user's own undo still takes back their change alone.
+    assert!(a.undo());
+    assert_eq!(a.text.to_string(), "zero\none\ntwo\nthree\n");
+}
+
+/// The service took what was typed before the connection dropped, though
+/// the editor never heard: its text is the editor's, and nothing is sent
+/// twice.
+#[test]
+fn starting_over_sends_nothing_already_taken() {
+    let mut auth = authority("one\n");
+    let mut a = Editor::open("a", &auth);
+    a.edit(3, 0, "!", Instant::now());
+    a.push(&mut auth);
+    let again = authority(&auth.text().to_string());
+    let change = a
+        .sync
+        .restart("a2", again.version(), &again.text().to_string(), &a.text)
+        .unwrap();
+    assert!(change.is_none());
+    assert!(a.sync.pending().is_empty());
+    assert_eq!(a.text.to_string(), "one!\n");
 }
 
 /// What was typed while the service could not be told is carried onto the

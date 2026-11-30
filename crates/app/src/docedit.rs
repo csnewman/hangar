@@ -56,6 +56,9 @@ pub const UNDO_GROUP: Duration = Duration::from_millis(800);
 /// authority's to take, and the user's own steps of undo and redo.
 pub struct DocSync {
     client: collab::Client,
+    /// The text at the client's version: what the authority last
+    /// confirmed, which the changes not yet confirmed are made to.
+    confirmed: Rope,
     /// The authority's changes received lately, to place others' carets
     /// made at an earlier version.
     recent: crate::presence::Recent,
@@ -67,10 +70,12 @@ pub struct DocSync {
 }
 
 impl DocSync {
-    /// The document opened at version, as the authority's client id.
-    pub fn new(id: &str, version: u64) -> Self {
+    /// The document opened as text at version, as the authority's client
+    /// id.
+    pub fn new(id: &str, version: u64, text: &str) -> Self {
         DocSync {
             client: collab::Client::new(id, version),
+            confirmed: Rope::from(text),
             recent: Default::default(),
             undo: vec![],
             redo: vec![],
@@ -108,14 +113,44 @@ impl DocSync {
         self.last_typed = None;
     }
 
-    /// Takes a change of the user's that is not a step of undo: what was
-    /// typed while the authority could not be told, carried onto the
-    /// document it has.
-    pub fn carry(&mut self, change: ChangeSet) {
-        self.client.local(change);
-        self.undo.clear();
-        self.redo.clear();
+    /// Starts over on the document as the authority gave it afresh, text
+    /// at version as the client id, the editor holding held. Where text
+    /// differs from the text last confirmed is others' change (the file
+    /// changed on disk meanwhile, say), returned to put into the editor;
+    /// the user's changes the authority did not confirm are carried onto
+    /// it, to send again. A text that is the editor's already means the
+    /// authority took them all.
+    pub fn restart(
+        &mut self,
+        id: &str,
+        version: u64,
+        text: &str,
+        held: &Rope,
+    ) -> Result<Option<ChangeSet>, Error> {
+        let mut client = collab::Client::new(id, version);
+        let mut theirs = None;
+        if *held != *text {
+            let len = self.confirmed.len_utf16();
+            let mine = self
+                .client
+                .pending()
+                .iter()
+                .try_fold(ChangeSet::empty(len), |all, c| all.compose(c))?;
+            let since = difference(&self.confirmed.to_string(), text)
+                .unwrap_or_else(|| ChangeSet::empty(len));
+            client.local(mine.map(&since, false)?);
+            let change = since.map(&mine, true)?;
+            if !change.is_empty() {
+                self.undo = map_all(&self.undo, &change);
+                self.redo = map_all(&self.redo, &change);
+                theirs = Some(change);
+            }
+        }
+        self.client = client;
+        self.confirmed = Rope::from(text);
+        self.recent = Default::default();
         self.last_typed = None;
+        Ok(theirs)
     }
 
     /// The changes to push, at version.
@@ -162,13 +197,15 @@ impl DocSync {
         updates: &[Update],
     ) -> Result<Option<ChangeSet>, Error> {
         let had = self.client.version();
+        let change = self.client.receive(version, updates)?;
         for (k, u) in updates.iter().enumerate() {
             let v = version + k as u64;
             if v >= had {
                 self.recent.add(v, u.changes.clone());
+                apply(&u.changes, &mut self.confirmed);
             }
         }
-        let Some(change) = self.client.receive(version, updates)? else {
+        let Some(change) = change else {
             return Ok(None);
         };
         self.undo = map_all(&self.undo, &change);
@@ -1151,7 +1188,8 @@ impl DocEditor {
 
     /// Takes the service's answer to opening the document again after the
     /// connection was lost: what it missed, when the service could carry on;
-    /// else the text afresh, onto which what was typed meanwhile is put.
+    /// else the text afresh, onto which what was typed and not confirmed is
+    /// put.
     fn reopened(&mut self, v: Value, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sync) = &self.sync else {
             return self.opened(v, window, cx);
@@ -1170,20 +1208,29 @@ impl DocEditor {
             cx.notify();
             return;
         }
-        // The service started over: its text is the document, and the
-        // editor's differences from it are the user's, sent as such.
-        let text = v["text"].as_str().unwrap_or_default().to_string();
-        let mut sync = DocSync::new(
-            v["client"].as_str().unwrap_or_default(),
-            v["version"].as_u64().unwrap_or(0),
-        );
-        if let Some(change) = difference(&text, &self.shadow.to_string()) {
-            sync.carry(change);
+        // The service started over, or could not carry on: its text is the
+        // document, and what changed in it meanwhile is another's change.
+        let restarted = self.sync.as_mut().map(|s| {
+            s.restart(
+                v["client"].as_str().unwrap_or_default(),
+                v["version"].as_u64().unwrap_or(0),
+                v["text"].as_str().unwrap_or_default(),
+                &self.shadow,
+            )
+        });
+        match restarted {
+            Some(Ok(Some(change))) => {
+                self.apply(&change, false, window, cx);
+                self.mark_edited(&change, cx);
+            }
+            Some(Ok(None)) => {}
+            // What the editor had cannot be placed on it: the service's
+            // text is taken as it is.
+            _ => return self.opened(v, window, cx),
         }
         self.epoch = v["epoch"].as_str().unwrap_or_default().to_string();
         self.saved = v["saved"].as_u64().unwrap_or(0);
         self.save_error = None;
-        self.sync = Some(sync);
         self.presences(&v, cx);
         self.push(cx);
         cx.notify();
@@ -1201,6 +1248,7 @@ impl DocEditor {
         self.sync = Some(DocSync::new(
             v["client"].as_str().unwrap_or_default(),
             v["version"].as_u64().unwrap_or(0),
+            &text,
         ));
         // Setting the value is not told as an edit.
         self.echoes = Echoes::default();

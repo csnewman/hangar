@@ -51,7 +51,7 @@ fn a_caret_made_earlier_moves_over_what_changed_since() {
 /// stays on the same text in the editor.
 #[test]
 fn a_caret_moves_over_changes_not_yet_confirmed() {
-    let mut s = DocSync::new("me", 0);
+    let mut s = DocSync::new("me", 0, "123");
     s.receive(
         0,
         &[Update {
