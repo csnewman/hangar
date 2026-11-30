@@ -304,19 +304,71 @@ impl Client {
 
     /// Creates and opens name in set to read and write, giving its stateid.
     fn open(&mut self, set: &str, name: &str) -> Vec<u8> {
+        self.open_in(&[set], name)
+    }
+
+    /// Creates and opens name in the directory dir names, from the root.
+    fn open_in(&mut self, dir: &[&str], name: &str) -> Vec<u8> {
         let id = self.id;
         let mut d = self.run(|e| {
-            path(e, &[set]);
+            path(e, dir);
             // OPEN: seqid, both access, no deny, owner, create unchecked
             // with no attributes, by name.
             e.u32(18).u32(0).u32(3).u32(0).u64(id).str("owner");
             e.u32(1).u32(0).u32(0).u32(0).u32(0).str(name);
-            3
+            dir.len() as u32 + 2
         });
         assert_eq!(status(&mut d), 0, "PUTROOTFH");
-        assert_eq!(status(&mut d), 0, "LOOKUP {set}");
+        for p in dir {
+            assert_eq!(status(&mut d), 0, "LOOKUP {p}");
+        }
         assert_eq!(status(&mut d), 0, "OPEN {name}");
         d.fixed(16)
+    }
+
+    /// Renames from to to in the directory dir names, giving its status.
+    fn rename_in(&mut self, dir: &[&str], from: &str, to: &str) -> u32 {
+        let n = dir.len() as u32 + 1;
+        let mut d = self.run(|e| {
+            path(e, dir);
+            e.u32(32); // SAVEFH
+            path(e, dir);
+            e.u32(29).str(from).str(to); // RENAME
+            2 * n + 2
+        });
+        for _ in 0..2 * n + 1 {
+            assert_eq!(status(&mut d), 0, "the path to {dir:?}");
+        }
+        status(&mut d)
+    }
+
+    /// Writes data at the start of the file parts names through the open
+    /// sid, and reads it back: the WRITE's status, the READ's, and what it
+    /// read.
+    fn write_read(&mut self, parts: &[&str], sid: &[u8], data: &[u8]) -> (u32, u32, Vec<u8>) {
+        let mut d = self.run(|e| {
+            path(e, parts);
+            e.u32(38).fixed(sid).u64(0).u32(2).opaque(data);
+            e.u32(25).fixed(sid).u64(0).u32(100);
+            parts.len() as u32 + 3
+        });
+        for p in parts {
+            assert_eq!(status(&mut d), 0, "the path to {p}");
+        }
+        status(&mut d);
+        let wrote = status(&mut d);
+        if wrote != 0 {
+            return (wrote, 0, vec![]);
+        }
+        d.u32();
+        d.u32();
+        d.fixed(8);
+        let read = status(&mut d);
+        if read != 0 {
+            return (wrote, read, vec![]);
+        }
+        d.bool();
+        (wrote, read, d.opaque())
     }
 }
 
@@ -652,6 +704,38 @@ fn rename() {
     assert_eq!(mv("s", "s"), 0, "RENAME");
     assert!(!f.path("s/a").exists() && f.path("s/b").exists());
     assert_eq!(list(&mut c, &["s"]), ["b"]);
+}
+
+// A file stays open across a rename of it, or of the directory it is in,
+// and is written and read through its open by its new name: Linux's client
+// renames a file removed while open aside (.nfsXXXX) and reads it there.
+#[test]
+fn an_open_file_follows_a_rename() {
+    let f = Fixture::new("openrename", sets(&["s"]));
+    f.make_set("s");
+    std::fs::create_dir(f.path("s/d")).unwrap();
+    let mut c = connect(&f, "a");
+
+    let a = c.open("s", "a");
+    assert_eq!(
+        c.write_read(&["s", "a"], &a, b"one"),
+        (0, 0, b"one".to_vec())
+    );
+    assert_eq!(c.rename_in(&["s"], "a", ".nfs0001"), 0, "RENAME");
+    assert_eq!(
+        c.write_read(&["s", ".nfs0001"], &a, b"two"),
+        (0, 0, b"two".to_vec()),
+        "the renamed file through its open"
+    );
+    assert_eq!(std::fs::read(f.path("s/.nfs0001")).unwrap(), b"two");
+
+    let g = c.open_in(&["s", "d"], "g");
+    assert_eq!(c.rename_in(&["s"], "d", "e"), 0, "RENAME of the directory");
+    assert_eq!(
+        c.write_read(&["s", "e", "g"], &g, b"three"),
+        (0, 0, b"three".to_vec()),
+        "a file in the renamed directory through its open"
+    );
 }
 
 // Who a set's callers act as: one owner for everything, root as nobody,

@@ -843,6 +843,7 @@ impl Server {
             return Server::status(&std::io::Error::last_os_error());
         }
         self.h.moved(&from, &to);
+        self.states_moved(&from, &to);
         write_change_info(w, src_before, self.change_of(&cs.save));
         write_change_info(w, dst_before, self.change_of(&cs.cur));
         NFS_OK

@@ -236,6 +236,21 @@ fn write_at(fd: RawFd, data: &[u8], off: u64) -> io::Result<usize> {
 }
 
 impl Server {
+    /// Moves the states of what a rename moved -- the file, or everything
+    /// under the directory -- to their new paths, which a call's current
+    /// file is matched against: a file stays open across a rename, as
+    /// Linux's client renames a file removed while open aside (.nfsXXXX)
+    /// and reads and writes it after.
+    pub(crate) fn states_moved(&self, from: &[u8], to: &[u8]) {
+        let under = [from, b"/"].concat();
+        let mut inner = self.inner.lock().unwrap();
+        for st in inner.states.values_mut() {
+            if st.path == from || st.path.starts_with(&under) {
+                st.path = [to, &st.path[from.len()..]].concat();
+            }
+        }
+    }
+
     /// The file to read or write the current file through: the state's, or
     /// for none, one opened for the call alone.
     fn io_file(&self, cs: &Cstate, id: Stateid, write: bool) -> Result<Arc<Fd>, u32> {
