@@ -446,7 +446,6 @@ impl Pve {
             let mut form = vec![
                 ("vmid", id.to_string()),
                 ("name", vm_name(&self.cfg.prefix, name)),
-                ("tags", format!("{TAG};{};hangar-env", self.cfg.prefix)),
                 ("description", format!("Hangar environment {environment}")),
                 ("ostype", "l26".into()),
                 ("cpu", "host".into()),
@@ -500,26 +499,41 @@ impl Pve {
                 Err(e) => return Err(e),
             }
         };
-        // Proxmox's own firewall for the VM, which applies where the
-        // datacenter's firewall is on: nothing inbound but replies, DHCP
-        // and neighbour discovery, no router advertisements out, and no MAC
-        // but the VM's own. Not an address filter: the network's DHCP gives
-        // the address. The guest's own firewall stands either way.
-        self.client
-            .put(
-                &self.vm(id, "firewall/options"),
-                &[
-                    ("enable", "1"),
-                    ("policy_in", "DROP"),
-                    ("policy_out", "ACCEPT"),
-                    ("dhcp", "1"),
-                    ("ndp", "1"),
-                    ("radv", "0"),
-                    ("macfilter", "1"),
-                    ("ipfilter", "0"),
-                ],
-            )
-            .await?;
+        let set_up = async {
+            // Tagged once it is in its pool: Proxmox checks the tags a VM
+            // is made with on /vms/<id> alone, before the VM joins its
+            // pool, which a token with its rights on the pool alone fails.
+            let tags = format!("{TAG};{};hangar-env", self.cfg.prefix);
+            self.client
+                .put(&self.vm(id, "config"), &[("tags", tags.as_str())])
+                .await?;
+            // Proxmox's own firewall for the VM, which applies where the
+            // datacenter's firewall is on: nothing inbound but replies, DHCP
+            // and neighbour discovery, no router advertisements out, and no
+            // MAC but the VM's own. Not an address filter: the network's
+            // DHCP gives the address. The guest's own firewall stands either
+            // way.
+            self.client
+                .put(
+                    &self.vm(id, "firewall/options"),
+                    &[
+                        ("enable", "1"),
+                        ("policy_in", "DROP"),
+                        ("policy_out", "ACCEPT"),
+                        ("dhcp", "1"),
+                        ("ndp", "1"),
+                        ("radv", "0"),
+                        ("macfilter", "1"),
+                        ("ipfilter", "0"),
+                    ],
+                )
+                .await
+        };
+        // A VM left untagged is one no sweep finds, so one not set up goes.
+        if let Err(e) = set_up.await {
+            let _ = self.destroy(id).await;
+            return Err(e);
+        }
         Ok(id)
     }
 

@@ -914,7 +914,6 @@ impl Proxmox {
         let mut form = vec![
             ("vmid", vmid.as_str()),
             ("name", name.as_str()),
-            ("tags", tags.as_str()),
             ("ostype", "l26"),
             ("cpu", "host"),
             ("cores", cores.as_str()),
@@ -939,6 +938,12 @@ impl Proxmox {
             .post(&format!("/nodes/{}/qemu", enc(node)), &form)
             .await?;
         self.wait(node, &upid).await?;
+        // Tagged once it is in its pool: Proxmox checks the tags a VM is
+        // made with on /vms/<id> alone, before the VM joins its pool, which a
+        // token with its rights on the pool alone fails.
+        self.client
+            .put(&self.vm(node, id, "config"), &[("tags", tags.as_str())])
+            .await?;
         self.client
             .put(
                 &self.vm(node, id, "firewall/options"),
