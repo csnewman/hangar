@@ -10,11 +10,13 @@
  * the target under the shared directory, each ending in a NUL.
  *
  *	'f' a file: the name, and its lock file beside it (<name>.lock), are
- *	    the target's. A file saved by writing another and renaming it
- *	    over the name is copied beside the target and renamed there.
+ *	    the target's. A file or symlink made beside the name and renamed
+ *	    over it is copied beside the target and renamed there.
  *	'd' a directory: the name, and everything under it, are the target's
  *	'x' excluded: a name inside a routed directory that is the mount's own
- *	    again, and everything under it, with no target
+ *	    again, and everything under it, with no target. A file or symlink
+ *	    made in the routed directory and renamed over the name is copied
+ *	    beside it and renamed there.
  *
  * A path is absolute, from the mount's root, with no trailing slash; a
  * target is relative, with no "..". The target's parent must exist for the

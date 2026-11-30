@@ -109,7 +109,8 @@ static int hfs_d_revalidate(struct inode *dir, const struct qstr *name,
 
 		if (READ_ONCE(lower->d_flags) & DCACHE_OP_REVALIDATE)
 			return -ECHILD;
-		if (inode && !READ_ONCE(hfs_lower_inode(inode)->i_nlink))
+		if (inode && (hfs_lower_inode(inode) != READ_ONCE(lower->d_inode) ||
+			      !READ_ONCE(hfs_lower_inode(inode)->i_nlink)))
 			return -ECHILD;
 		return 1;
 	}
@@ -133,6 +134,13 @@ static int hfs_d_revalidate(struct inode *dir, const struct qstr *name,
 	if (d_really_is_positive(dentry)) {
 		struct inode *inode = d_inode(dentry);
 
+		/*
+		 * Another inode below: the name was renamed from one
+		 * filesystem to the other and its lower dentry is the copy's
+		 * (hfs_rename_across), or the lower file is gone.
+		 */
+		if (hfs_lower_inode(inode) != d_inode(lower))
+			return 0;
 		hfs_copy_attr(inode, hfs_lower_inode(inode));
 		if (!inode->i_nlink)
 			return 0;

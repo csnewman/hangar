@@ -7,7 +7,7 @@
  * A routed name's lower dentry is in the shared directory (route.c), so a
  * name's lower parent is its lower dentry's, which need not be its parent's
  * lower dentry. A rename or link between the two filesystems is EXDEV, but
- * for a file renamed onto a routed name (hfs_rename_in).
+ * for a file or symlink renamed from one to the other (hfs_rename_across).
  */
 
 #include "hangarfs.h"
@@ -433,24 +433,87 @@ static void hfs_unlink_lower(struct dentry *lower)
 }
 
 /*
- * A file renamed from here onto a routed name: a save written beside the
- * name and renamed over it, which is how most programs save atomically.
- * The file is copied to a new one beside the target, which is renamed over
- * the target there -- as atomic, in the shared filesystem, as the save
- * meant to be -- and then removed here. This dentry, left on a removed
- * lower one, is looked up again (hfs_d_revalidate).
+ * Removes a lower dentry whose only reference is the caller's, taking none
+ * of its own as start_removing_dentry() does: NFS removes a file only when
+ * nothing else holds its dentry, and renames it aside otherwise.
  */
-static int hfs_rename_in(struct dentry *old, struct dentry *new,
-			 unsigned int flags)
+static void hfs_remove_lower(struct dentry *lower)
 {
-	struct hfs_sb_info *sbi = HFS_SB(old->d_sb);
-	struct dentry *lower_old = hfs_lower_dentry(old);
+	struct dentry *parent = dget_parent(lower);
+	struct inode *dir = d_inode(parent);
+
+	inode_lock_nested(dir, I_MUTEX_PARENT);
+	if (!IS_DEADDIR(dir) && lower->d_parent == parent &&
+	    !d_unhashed(lower) && d_is_positive(lower))
+		vfs_unlink(&nop_mnt_idmap, dir, lower, NULL);
+	inode_unlock(dir);
+	dput(parent);
+}
+
+/* Makes tmp, in dir, a symlink to where link points. */
+static int hfs_copy_link(struct dentry *link, struct inode *dir,
+			 struct dentry *tmp)
+{
+	DEFINE_DELAYED_CALL(done);
+	const char *target;
+	int err;
+
+	target = vfs_get_link(link, &done);
+	if (IS_ERR(target))
+		return PTR_ERR(target);
+	err = vfs_symlink(&nop_mnt_idmap, dir, tmp, target, NULL);
+	do_delayed_call(&done);
+	return err;
+}
+
+/* Copies old's lower file's contents into tmp, made beside new's. */
+static int hfs_copy_file(struct dentry *old, struct dentry *new,
+			 struct dentry *tmp)
+{
+	struct path src, dst;
+	struct file *in, *out;
+	int err;
+
+	hfs_lower_path(old, &src);
+	hfs_lower_path(new, &dst);
+	dst.dentry = tmp;
+	in = kernel_file_open(&src, O_RDONLY, current_cred());
+	if (IS_ERR(in))
+		return PTR_ERR(in);
+	out = kernel_file_open(&dst, O_WRONLY, current_cred());
+	if (IS_ERR(out)) {
+		err = PTR_ERR(out);
+	} else {
+		err = hfs_copy_data(in, out);
+		fput(out);
+	}
+	fput(in);
+	return err;
+}
+
+/*
+ * A file or symlink renamed from one of the two filesystems to the other:
+ * onto a routed name from beside it, or onto an excluded name from the
+ * routed directory around it. Either is how programs replace a name
+ * atomically -- a save written beside a file, a link made beside a link,
+ * renamed over it. The file or link is copied to a new one beside the
+ * target, which is renamed over the target there -- as atomic, in the
+ * target's filesystem, as the rename meant to be -- and then removed where
+ * it was.
+ *
+ * This dentry, which the VFS moves to the new name, is given the copy as
+ * its lower dentry before the original is removed: NFS renames a file
+ * still in use aside (.nfsXXXX) rather than remove it, and this dentry
+ * would keep the original in use. Its inode is the original's, so the name
+ * is looked up again (hfs_d_revalidate).
+ */
+static int hfs_rename_across(struct dentry *old, struct dentry *new,
+			     unsigned int flags)
+{
+	struct dentry *lower_old = dget(hfs_lower_dentry(old));
 	struct dentry *lower_new = hfs_lower_dentry(new);
 	struct dentry *dir = dget_parent(lower_new);
-	struct path src = { .mnt = sbi->lower.mnt, .dentry = lower_old };
-	struct path dst = { .mnt = sbi->shared.mnt };
 	struct renamedata rd = {};
-	struct file *in, *out;
 	struct dentry *tmp;
 	char name[24];
 	int err;
@@ -465,29 +528,21 @@ static int hfs_rename_in(struct dentry *old, struct dentry *new,
 		err = PTR_ERR(tmp);
 		goto out;
 	}
-	err = d_really_is_positive(tmp) ? -EEXIST :
-		vfs_create(&nop_mnt_idmap, tmp,
-			   d_inode(lower_old)->i_mode & S_IALLUGO, NULL);
+	if (d_really_is_positive(tmp))
+		err = -EEXIST;
+	else if (d_is_symlink(old))
+		err = hfs_copy_link(lower_old, d_inode(dir), tmp);
+	else
+		err = vfs_create(&nop_mnt_idmap, tmp,
+				 d_inode(lower_old)->i_mode & S_IALLUGO, NULL);
 	tmp = end_creating_keep(tmp);
 	if (err) {
 		dput(tmp);
 		goto out;
 	}
 
-	dst.dentry = tmp;
-	in = kernel_file_open(&src, O_RDONLY, current_cred());
-	out = kernel_file_open(&dst, O_WRONLY, current_cred());
-	if (IS_ERR(in))
-		err = PTR_ERR(in);
-	else if (IS_ERR(out))
-		err = PTR_ERR(out);
-	else
-		err = hfs_copy_data(in, out);
-	if (!IS_ERR(in))
-		fput(in);
-	if (!IS_ERR(out))
-		fput(out);
-
+	if (d_is_reg(old))
+		err = hfs_copy_file(old, new, tmp);
 	if (!err) {
 		rd.mnt_idmap = &nop_mnt_idmap;
 		rd.old_parent = dir;
@@ -498,12 +553,15 @@ static int hfs_rename_in(struct dentry *old, struct dentry *new,
 			end_renaming(&rd);
 		}
 	}
-	if (err)
+	if (err) {
 		hfs_unlink_lower(tmp);
-	else
-		hfs_unlink_lower(lower_old);
+	} else {
+		hfs_set_lower(old, tmp);
+		hfs_remove_lower(lower_old);
+	}
 	dput(tmp);
 out:
+	dput(lower_old);
 	dput(dir);
 	return err;
 }
@@ -526,9 +584,9 @@ static int hfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	int err;
 
 	if (lower_old->d_sb != lower_new->d_sb) {
-		if (hfs_is_shared(new) && d_is_reg(old) &&
+		if ((d_is_reg(old) || d_is_symlink(old)) &&
 		    !(flags & (RENAME_EXCHANGE | RENAME_WHITEOUT)))
-			return hfs_rename_in(old, new, flags);
+			return hfs_rename_across(old, new, flags);
 		return -EXDEV;
 	}
 	recheck = (d_is_dir(old) || (target && d_is_dir(new))) &&
