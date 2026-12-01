@@ -1859,6 +1859,43 @@
   margin: 0 0 6px;
 }
 
+.code-lsp-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.code-lsp-terms {
+  max-height: 180px;
+  margin: 0 0 8px;
+  overflow: auto;
+  padding: 6px 8px;
+  white-space: pre-wrap;
+  font-size: 11px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--code-bg);
+}
+
+.code-lsp-consent {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.code-lsp-consent label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+}
+
+.code-lsp-progress {
+  width: 100%;
+}
+
 .code-lsp-install {
   display: flex;
   align-items: center;

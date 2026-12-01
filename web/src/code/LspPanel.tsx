@@ -2,7 +2,7 @@ import { Copy, Play, RefreshCw, Settings, SquareTerminal } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
 import { formatAgo } from '../components/format'
-import type { CodeClient, ServerInfo } from './client'
+import type { CodeClient, GolandStatus, ServerInfo } from './client'
 import { copyText, shortcut } from './ContextMenu'
 import type { Languages, ServerState } from './lsp'
 
@@ -47,6 +47,12 @@ export function ServerChip({
   } else if (server?.state === 'untrusted') {
     text = 'Restricted'
     tip = `No language server: ${server.folder} is not trusted to run its code.`
+  } else if (server?.state === 'missing' && server.goland?.state === 'downloading') {
+    text = 'Downloading Go by GoLand…'
+    tip = `${server.why}. Click for its progress.`
+  } else if (server?.state === 'missing' && server.goland?.state === 'checking') {
+    text = 'Looking up Go by GoLand…'
+    tip = `${server.why}.`
   } else if (server?.state === 'missing') {
     text = server.stopped ? `${server.language} server stopped` : 'No language server'
     tip = `${server.why}. Click for what to do.`
@@ -134,6 +140,8 @@ function LspPanel({
 
   const running = info?.running ? info : null
   const name = running?.serverInfo?.name ?? (server.state === 'ready' ? server.command : server.language)
+  const goland = (info && !info.running && 'goland' in info ? info.goland : undefined) ??
+    (server.state === 'missing' ? server.goland : undefined)
 
   return (
     <div className="code-lsp-panel" role="dialog" aria-label={`${server.language} language server`}>
@@ -154,6 +162,7 @@ function LspPanel({
         )}
       </div>
       {error && <p className="code-note code-note-error">{error}</p>}
+      {server.language === 'go' && <GoServerChoice client={client} languages={languages} onError={setError} />}
 
       {running && (
         <>
@@ -213,7 +222,11 @@ function LspPanel({
         </>
       )}
 
-      {!running && (
+      {!running && goland && (
+        <GolandSetup status={goland} client={client} languages={languages} onClose={onClose} onError={setError} />
+      )}
+
+      {!running && !goland && (
         <div className="code-lsp-missing-body">
           <p>
             {server.state === 'missing'
@@ -278,6 +291,196 @@ function LspPanel({
           </div>
         </div>
       )}
+    </div>
+  )
+}
+
+// GoServerChoice is which server Go has, gopls or Go by GoLand, as the
+// settings say; choosing one starts Go's server again with it.
+function GoServerChoice({
+  client,
+  languages,
+  onError,
+}: {
+  client: CodeClient
+  languages: Languages
+  onError: (e: string) => void
+}) {
+  const [chosen, setChosen] = useState<'gopls' | 'goland' | null>(null)
+  useEffect(() => {
+    let live = true
+    client.settings().then(
+      (s) => live && setChosen(s.goServer === 'goland' ? 'goland' : 'gopls'),
+      (e: Error) => live && onError(e.message),
+    )
+    return () => {
+      live = false
+    }
+  }, [client, onError])
+  const choose = async (v: 'gopls' | 'goland') => {
+    if (v === chosen) return
+    try {
+      const s = { ...(await client.settings()) }
+      if (v === 'goland') s.goServer = 'goland'
+      else delete s.goServer
+      await client.saveSettings(s)
+      setChosen(v)
+      await languages.restart('go')
+      languages.retry('go')
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e))
+    }
+  }
+  return (
+    <div className="code-lsp-choice">
+      <span className="muted small">Server</span>
+      <div className="code-changes-mode" role="radiogroup" aria-label="Go's language server">
+        <button type="button" role="radio" aria-checked={chosen === 'gopls'} onClick={() => choose('gopls')}>
+          gopls
+        </button>
+        <button type="button" role="radio" aria-checked={chosen === 'goland'} onClick={() => choose('goland')}>
+          Go by GoLand
+        </button>
+      </div>
+      {chosen === 'goland' && <span className="muted small">JetBrains' preview, downloaded into the environment</span>}
+    </div>
+  )
+}
+
+// The regions JetBrains offers its terms for, and what may be sent to it.
+const GOLAND_REGIONS: [string, string][] = [
+  ['africa', 'Africa'],
+  ['americas', 'Americas'],
+  ['apac', 'Asia (Except Mainland China)'],
+  ['china', 'Mainland China'],
+  ['europe', 'Europe'],
+  ['middle_east', 'Middle East'],
+  ['oceania', 'Oceania'],
+]
+const GOLAND_SHARING: [string, string][] = [
+  ['none', "Don't Send"],
+  ['anonymous', 'Send Anonymous Statistics'],
+  ['full', 'Send Detailed Statistics'],
+]
+
+// GolandSetup is Go by GoLand before it can start: its latest build looked
+// up or downloading, its terms to accept with the region and statistics
+// JetBrains asks for, or why it cannot be had.
+function GolandSetup({
+  status,
+  client,
+  languages,
+  onClose,
+  onError,
+}: {
+  status: GolandStatus
+  client: CodeClient
+  languages: Languages
+  onClose: () => void
+  onError: (e: string) => void
+}) {
+  const [region, setRegion] = useState('')
+  const [sharing, setSharing] = useState('none')
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    let live = true
+    client.settings().then((s) => {
+      const g = (s.goland ?? {}) as { region?: string; dataSharing?: string }
+      if (!live) return
+      if (g.region) setRegion(g.region)
+      if (g.dataSharing) setSharing(g.dataSharing)
+    }, () => {})
+    return () => {
+      live = false
+    }
+  }, [client])
+  const mb = (n?: number) => Math.round((n ?? 0) / (1 << 20))
+  const accept = async () => {
+    setBusy(true)
+    try {
+      const s = { ...(await client.settings()) }
+      s.goServer = 'goland'
+      s.goland = { ...((s.goland ?? {}) as object), eula: status.hash, region, dataSharing: sharing }
+      await client.saveSettings(s)
+      languages.retry('go')
+      onClose()
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const again = async () => {
+    try {
+      await client.golandCheck()
+      languages.retry('go')
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e))
+    }
+  }
+  if (status.state === 'checking') return <p className="code-note">Looking up Go by GoLand's latest build…</p>
+  if (status.state === 'downloading')
+    return (
+      <div className="code-lsp-missing-body">
+        <p>
+          Downloading Go by GoLand… {mb(status.got)}
+          {status.total ? ` of ${mb(status.total)}` : ''} MB
+        </p>
+        <progress className="code-lsp-progress" value={status.got ?? 0} max={status.total || undefined} />
+      </div>
+    )
+  if (status.state === 'terms')
+    return (
+      <div className="code-lsp-missing-body">
+        <p>
+          Go by GoLand {status.version} is downloaded. To start it, accept JetBrains' terms for it, and choose your
+          region and what it sends to JetBrains.
+        </p>
+        <pre className="code-lsp-terms">{status.terms}</pre>
+        <div className="code-lsp-consent">
+          <label>
+            Region
+            <select value={region} onChange={(e) => setRegion(e.target.value)}>
+              <option value="" disabled>
+                Choose…
+              </option>
+              {GOLAND_REGIONS.map(([v, l]) => (
+                <option key={v} value={v}>
+                  {l}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Usage statistics
+            <select value={sharing} onChange={(e) => setSharing(e.target.value)}>
+              {GOLAND_SHARING.map(([v, l]) => (
+                <option key={v} value={v}>
+                  {l}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <div className="code-lsp-actions">
+          <button type="button" className="btn btn-sm btn-primary" disabled={!region || busy} onClick={accept}>
+            <Play size={12} /> Accept and Start
+          </button>
+        </div>
+      </div>
+    )
+  return (
+    <div className="code-lsp-missing-body">
+      <p>
+        {status.state === 'unavailable'
+          ? `Go by GoLand is unavailable here: ${status.message ?? ''}`
+          : `Go by GoLand could not be downloaded: ${status.message ?? 'no reason was given'}`}
+      </p>
+      <div className="code-lsp-actions">
+        <button type="button" className="btn btn-sm btn-primary" onClick={again}>
+          <RefreshCw size={12} /> Try again
+        </button>
+      </div>
     </div>
   )
 }

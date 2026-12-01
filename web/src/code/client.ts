@@ -120,10 +120,26 @@ export interface Bytes {
 }
 
 // MissingServer is why a language has no server, and the servers that
-// would serve it, with how each is installed when Hangar knows.
+// would serve it, with how each is installed when Hangar knows; for Go with
+// Go by GoLand chosen, where it stands.
 export interface MissingServer {
   missing: string
   install: { command: string; install?: string }[]
+  goland?: GolandStatus
+}
+
+// GolandStatus is where Go by GoLand stands while the settings choose it
+// for Go: a look for its latest build, its download, its terms to accept,
+// or why it cannot be had.
+export interface GolandStatus {
+  state: 'off' | 'checking' | 'downloading' | 'terms' | 'ready' | 'unavailable' | 'failed'
+  got?: number
+  total?: number
+  terms?: string
+  hash?: string
+  version?: string
+  server?: string
+  message?: string
 }
 
 // A message between a language server and the service, for debugging.
@@ -651,6 +667,10 @@ export class CodeClient {
   }
   saveSettings(settings: Record<string, unknown>) {
     return this.request<void>('settings.set', { settings })
+  }
+  // golandCheck has the service look for Go by GoLand's latest build now.
+  golandCheck() {
+    return this.request<GolandStatus>('goland.check')
   }
   searchFiles() {
     return this.request<{ files: string[]; truncated: boolean }>('search.files')

@@ -376,7 +376,14 @@ export type ServerState =
   | { state: 'starting'; language: string }
   | { state: 'untrusted'; language: string; folder: string }
   | { state: 'ready'; language: string; command: string; client: LSPClient }
-  | { state: 'missing'; language: string; why: string; install: MissingServer['install']; stopped?: boolean }
+  | {
+      state: 'missing'
+      language: string
+      why: string
+      install: MissingServer['install']
+      stopped?: boolean
+      goland?: MissingServer['goland']
+    }
 
 // Languages starts, keeps and forgets a tab's language servers. A server
 // is started the first time a file of its language is opened, and all of
@@ -544,7 +551,17 @@ export class Languages {
       return { state: 'starting', language }
     }
     if ('untrusted' in res) return { state: 'untrusted', language, folder: res.untrusted }
-    if ('missing' in res) return { state: 'missing', language, why: res.missing, install: res.install ?? [] }
+    if ('missing' in res) {
+      // While Go by GoLand is looked up or downloads, it is started again
+      // now and then, so that it starts once it has come.
+      if (res.goland?.state === 'checking' || res.goland?.state === 'downloading') {
+        const mine = this.servers.get(language)
+        setTimeout(() => {
+          if (this.servers.get(language) === mine) this.retry(language)
+        }, 3000)
+      }
+      return { state: 'missing', language, why: res.missing, install: res.install ?? [], goland: res.goland }
+    }
     const n = res.server
     this.numbers.set(n, language)
     const offs = new Map<(v: string) => void, () => void>()
