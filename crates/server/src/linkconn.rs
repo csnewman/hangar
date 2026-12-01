@@ -189,6 +189,22 @@ impl Conns {
         }
     }
 
+    /// Ends each of a person's connections, which are made again saying
+    /// what this place shares as it stands.
+    pub fn reconnect(&self, user: Uuid) {
+        let keys: Vec<Key> = self
+            .live
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(u, _)| *u == user)
+            .copied()
+            .collect();
+        for k in keys {
+            self.close(k);
+        }
+    }
+
     fn close(&self, key: Key) {
         if let Some(l) = self.live.lock().unwrap().remove(&key) {
             let _ = l.tx.send(Cmd::Close);
@@ -214,6 +230,9 @@ struct Wire {
     tx: mpsc::Sender<Frame>,
     /// The newest link level both places speak, once they have said.
     level: u32,
+    /// What either place leaves out of what they share, once they have
+    /// said.
+    unshared: Vec<String>,
 }
 
 impl Wire {
@@ -275,6 +294,7 @@ impl Wire {
             rx: in_rx,
             tx: out_tx,
             level: LEVELS[0],
+            unshared: vec![],
         }
     }
 
@@ -329,6 +349,7 @@ impl Wire {
             rx: in_rx,
             tx: out_tx,
             level: LEVELS[0],
+            unshared: vec![],
         }
     }
 
@@ -348,10 +369,34 @@ impl Wire {
     }
 }
 
-/// What the first two messages carry: the levels each side speaks.
+/// What the first two messages carry: the levels each side speaks, and
+/// what it leaves out of what it shares with the other for the person
+/// (`linksync::SHARES`), which neither then sends.
 #[derive(Serialize, Deserialize)]
 struct Hello {
     levels: [u32; 2],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unshared: Vec<String>,
+}
+
+/// What either of two places leaves out.
+fn either(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out = a.to_vec();
+    out.extend(b.iter().filter(|x| !a.contains(x)).cloned());
+    out
+}
+
+/// What this place leaves out of what it shares for a person; nothing
+/// left out should it not be read.
+async fn unshared(app: &App, user: Uuid) -> Vec<String> {
+    let read = async {
+        let mut tx = app.store.read().await?;
+        tx.link_unshared(user).await
+    };
+    read.await.unwrap_or_else(|e| {
+        eprintln!("hangar-server: reading what a person shares: {e}");
+        vec![]
+    })
 }
 
 fn speaks(levels: [u32; 2]) -> bool {
@@ -517,7 +562,8 @@ async fn keep(app: Arc<App>, place: Arc<Place>, key: Key) {
                 continue;
             }
         };
-        let failed = match dial(&place, person, &link).await {
+        let mine = unshared(&app, key.0).await;
+        let failed = match dial(&place, person, &link, &mine).await {
             Ok(Some(wire)) => match app.link_conns.take(key, place.id) {
                 Some((held, cmds)) => {
                     serve(&app, place.clone(), person, link, wire, held, cmds, true).await;
@@ -555,7 +601,12 @@ async fn keep(app: Arc<App>, place: Arc<Place>, key: Key) {
 /// Dials a linked place and says who this place is: the connection, once
 /// the other has answered as the key it was given for it; None when it
 /// holds a connection for the link already; else why not, in words.
-async fn dial(place: &Place, person: Uuid, link: &Link) -> Result<Option<Wire>, String> {
+async fn dial(
+    place: &Place,
+    person: Uuid,
+    link: &Link,
+    mine: &[String],
+) -> Result<Option<Wire>, String> {
     use tokio_tungstenite::Connector;
     let base = link.url.trim_end_matches('/');
     let url = match base.split_once("://") {
@@ -591,7 +642,7 @@ async fn dial(place: &Place, person: Uuid, link: &Link) -> Result<Option<Wire>, 
         }
         Err(e) => return Err(e.to_string()),
     };
-    introduce(place, person, link, Wire::client(ws)).await
+    introduce(place, person, link, Wire::client(ws), mine).await
 }
 
 /// Says who this place is over a connection to a linked place, as the
@@ -603,6 +654,7 @@ async fn introduce(
     person: Uuid,
     link: &Link,
     mut wire: Wire,
+    mine: &[String],
 ) -> Result<Option<Wire>, String> {
     let hello = Sealed::make(
         place,
@@ -611,7 +663,10 @@ async fn introduce(
         &link.public_key,
         person,
         None,
-        &Hello { levels: LEVELS },
+        &Hello {
+            levels: LEVELS,
+            unshared: mine.to_vec(),
+        },
     )?;
     if !wire.send_sealed(&hello).await {
         return Err("it closed the connection".into());
@@ -634,6 +689,7 @@ async fn introduce(
         return Err(refused("levels"));
     }
     wire.level = agreed(theirs.levels);
+    wire.unshared = either(mine, &theirs.unshared);
     Ok(Some(wire))
 }
 
@@ -661,7 +717,8 @@ pub async fn relay(app: Arc<App>, user: Uuid, other: Uuid, socket: axum::extract
             return;
         }
     };
-    match introduce(&place, person, &link, wire).await {
+    let mine = unshared(&app, user).await;
+    match introduce(&place, person, &link, wire, &mine).await {
         Ok(Some(wire)) => match app.link_conns.take(key, place.id) {
             Some((held, cmds)) => {
                 serve(&app, place.clone(), person, link, wire, held, cmds, true).await;
@@ -713,6 +770,8 @@ pub async fn accept(app: Arc<App>, socket: axum::extract::ws::WebSocket) {
         return;
     }
     wire.level = agreed(theirs.levels);
+    let mine = unshared(&app, link.user_id).await;
+    wire.unshared = either(&mine, &theirs.unshared);
     let Some((held, cmds)) = app.link_conns.take((link.user_id, msg.from), msg.from) else {
         wire.send(close("held")).await;
         return;
@@ -724,7 +783,10 @@ pub async fn accept(app: Arc<App>, socket: axum::extract::ws::WebSocket) {
         &link.public_key,
         msg.person,
         Some(&msg.nonce),
-        &Hello { levels: LEVELS },
+        &Hello {
+            levels: LEVELS,
+            unshared: mine,
+        },
     ) {
         Ok(a) => a,
         Err(e) => {
@@ -842,11 +904,12 @@ async fn serve(
                         eprintln!("hangar-server: sending files' versions to a linked place: {e}");
                     }
                 }
-                Some(Cmd::Files(jobs)) => {
+                Some(Cmd::Files(jobs)) if c.shares(crate::linksync::FILES) => {
                     for j in jobs {
                         let _ = out.send(j);
                     }
                 }
+                Some(Cmd::Files(_)) => {}
                 Some(Cmd::Images) => {
                     if let Err(e) = images(&c).await {
                         eprintln!("hangar-server: asking a linked place for images: {e}");
@@ -897,6 +960,21 @@ struct Conn<'a> {
     level: u32,
     /// The manifests and blobs asked of the other place, by digest.
     asked: &'a tokio::sync::Mutex<HashSet<String>>,
+}
+
+impl Conn<'_> {
+    /// Whether the connection carries a kind of record: one the other
+    /// place's level takes, which neither place leaves out.
+    fn carries(&self, kind: &str) -> bool {
+        crate::linksync::for_level(kind, self.level)
+            && crate::linksync::carried(kind, &self.wire.unshared)
+    }
+
+    /// Whether the connection carries what a choice shares: neither place
+    /// leaves it out.
+    fn shares(&self, what: &str) -> bool {
+        !self.wire.unshared.iter().any(|u| u == what)
+    }
 }
 
 /// The files a connection is to send, each with when it was asked for.
@@ -1161,6 +1239,15 @@ async fn binary(c: &Conn<'_>, frame: &[u8]) -> Result<(), String> {
     }
     let unread = |r| format!("it could not be read: {r:?}");
     match msg.kind.as_str() {
+        "file" | "image"
+            if !c.shares(if msg.kind == "file" {
+                crate::linksync::FILES
+            } else {
+                crate::linksync::IMAGES
+            }) =>
+        {
+            Ok(())
+        }
         "file" => {
             let (p, bytes): (FilePiece, Vec<u8>) = msg
                 .read_binary(body, c.place, "file", &c.link.public_key)
@@ -1184,7 +1271,7 @@ async fn binary(c: &Conn<'_>, frame: &[u8]) -> Result<(), String> {
 /// Brings the person's pending repositories as far as what is here lets,
 /// and asks the other place for what they lack, at link level 2.
 async fn images(c: &Conn<'_>) -> Result<(), String> {
-    if c.level < 2 || !c.here.images {
+    if c.level < 2 || !c.here.images || !c.shares(crate::linksync::IMAGES) {
         return Ok(());
     }
     let mut asked = c.asked.lock().await;
@@ -1248,6 +1335,9 @@ async fn taken(c: &Conn<'_>, p: &FilePiece, rel: Option<&str>) -> Result<(), Str
 /// Sends the versions of the person's files, having looked for changes
 /// to them first; a change found goes to their other connections too.
 async fn offer_files(c: &Conn<'_>) -> Result<(), String> {
+    if !c.shares(crate::linksync::FILES) {
+        return Ok(());
+    }
     let user = c.link.user_id;
     let (versions, found) =
         crate::linkfiles::versions(c.app, c.place.id, user, c.link.place_id, c.max).await?;
@@ -1318,7 +1408,7 @@ async fn offer(c: &Conn<'_>) -> Result<(), String> {
     }
     let versions = versions
         .into_iter()
-        .filter(|v| crate::linksync::for_level(&v.kind, c.level))
+        .filter(|v| c.carries(&v.kind))
         .collect();
     let msg = sealed(
         c.place,
@@ -1345,7 +1435,8 @@ async fn answer(c: &Conn<'_>, text: &str) -> Result<bool, String> {
     let unread = |r: Refused| format!("it could not be read: {r:?}");
     match msg.kind.as_str() {
         "versions" => {
-            let theirs: Versions = msg.read(c.place, "versions", key).map_err(unread)?;
+            let mut theirs: Versions = msg.read(c.place, "versions", key).map_err(unread)?;
+            theirs.versions.retain(|v| c.carries(&v.kind));
             let (changed, ex) = async {
                 let mut tx = app.store.begin().await?;
                 tx.lock_link_records(user).await?;
@@ -1353,8 +1444,7 @@ async fn answer(c: &Conn<'_>, text: &str) -> Result<bool, String> {
                 let mut ex =
                     crate::linksync::exchange(&mut tx, here, user, &theirs.versions).await?;
                 tx.commit().await?;
-                ex.records
-                    .retain(|r| crate::linksync::for_level(&r.version.kind, c.level));
+                ex.records.retain(|r| c.carries(&r.version.kind));
                 Ok::<_, StoreError>((changed, ex))
             }
             .await
@@ -1368,14 +1458,16 @@ async fn answer(c: &Conn<'_>, text: &str) -> Result<bool, String> {
             Ok(false)
         }
         "exchange" => {
-            let ex: Exchange = msg.read(c.place, "exchange", key).map_err(unread)?;
+            let mut ex: Exchange = msg.read(c.place, "exchange", key).map_err(unread)?;
+            ex.records.retain(|r| c.carries(&r.version.kind));
+            ex.want.retain(|(kind, _)| c.carries(kind));
             let (taken, wanted) = async {
                 let mut tx = app.store.begin().await?;
                 tx.lock_link_records(user).await?;
                 let taken = crate::linksync::accept(&mut tx, here, user, &ex.records).await?;
                 let mut wanted = crate::linksync::records(&mut tx, here, user, &ex.want).await?;
                 tx.commit().await?;
-                wanted.retain(|r| crate::linksync::for_level(&r.version.kind, c.level));
+                wanted.retain(|r| c.carries(&r.version.kind));
                 Ok::<_, StoreError>((taken, wanted))
             }
             .await
@@ -1400,7 +1492,8 @@ async fn answer(c: &Conn<'_>, text: &str) -> Result<bool, String> {
             Ok(true)
         }
         "records" => {
-            let sent: Records = msg.read(c.place, "records", key).map_err(unread)?;
+            let mut sent: Records = msg.read(c.place, "records", key).map_err(unread)?;
+            sent.records.retain(|r| c.carries(&r.version.kind));
             let taken = async {
                 let mut tx = app.store.begin().await?;
                 tx.lock_link_records(user).await?;
@@ -1417,6 +1510,8 @@ async fn answer(c: &Conn<'_>, text: &str) -> Result<bool, String> {
             }
             Ok(true)
         }
+        "file_versions" | "file_want" if !c.shares(crate::linksync::FILES) => Ok(false),
+        "image_want" if !c.shares(crate::linksync::IMAGES) => Ok(false),
         "file_versions" => {
             let theirs: FileVersions = msg.read(c.place, "file_versions", key).map_err(unread)?;
             let found =

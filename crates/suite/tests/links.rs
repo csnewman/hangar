@@ -1443,3 +1443,185 @@ async fn a_relayed_link_carries_what_neither_place_can() {
     .await;
     pipe.abort();
 }
+
+/// What a place leaves out of what it shares neither goes from it nor
+/// reaches it, and the rest still does; shared again, it is exchanged.
+#[tokio::test]
+async fn what_a_place_leaves_out_is_not_exchanged() {
+    let (Some(a), Some(b)) = (place().await, place().await) else {
+        return;
+    };
+    b.client
+        .set_link_sharing(&body(json!({ "unshared": ["templates"] })))
+        .await
+        .expect("leaving templates out");
+    link(&a, &b).await;
+    let from_a = a
+        .admin
+        .create_template(&body(hangar_suite::machine("From a", "private")))
+        .await
+        .expect("a template in a")
+        .into_inner();
+    let from_b = b
+        .admin
+        .create_template(&body(hangar_suite::machine("From b", "private")))
+        .await
+        .expect("a template in b")
+        .into_inner();
+    a.client
+        .add_login_key(&body(
+            json!({ "public_key": format!("{LOGIN_KEY} laptop") }),
+        ))
+        .await
+        .expect("a sign-in key");
+    // The key went in an exchange after both templates were made.
+    eventually("b to take the key", || async {
+        let keys = b.client.list_login_keys().await.ok()?.into_inner().items;
+        (!keys.is_empty()).then_some(())
+    })
+    .await;
+    assert!(
+        b.admin.get_template(&from_a.id).await.is_err(),
+        "a's kept from b"
+    );
+    assert!(
+        a.admin.get_template(&from_b.id).await.is_err(),
+        "b's kept from a"
+    );
+    let links = b.client.list_links().await.expect("b's links").into_inner();
+    assert_eq!(links.unshared.len(), 1, "b says what it leaves out");
+
+    b.client
+        .set_link_sharing(&body(json!({ "unshared": [] })))
+        .await
+        .expect("sharing everything");
+    eventually("each to take the other's template", || async {
+        (b.admin.get_template(&from_a.id).await.is_ok()
+            && a.admin.get_template(&from_b.id).await.is_ok())
+        .then_some(())
+    })
+    .await;
+}
+
+/// The profile's paths in a place, in order.
+async fn profile_paths(p: &Place) -> Vec<String> {
+    let packs = p.admin.list_packs().await.expect("packs").into_inner();
+    let profile = packs.into_iter().find(|k| k.builtin).expect("the profile");
+    let mut v: Vec<String> = profile.paths.iter().map(|x| x.path.to_string()).collect();
+    v.sort();
+    v
+}
+
+/// Gives the profile in a place these paths.
+async fn set_profile_paths(p: &Place, paths: &[String]) {
+    let packs = p.admin.list_packs().await.expect("packs").into_inner();
+    let profile = packs.into_iter().find(|k| k.builtin).expect("the profile");
+    let paths: Vec<_> = paths
+        .iter()
+        .map(|x| json!({ "path": x, "sensitive": false }))
+        .collect();
+    p.admin
+        .update_pack(
+            &profile.id,
+            &body(json!({
+                "name": profile.name,
+                "attach": profile.attach,
+                "paths": paths,
+            })),
+        )
+        .await
+        .expect("changing the profile");
+}
+
+/// The profile's paths follow an administrator: added in one place or
+/// removed in the other, the change reaches the other; left out by one
+/// place, they no longer reach it.
+#[tokio::test]
+async fn the_profiles_paths_follow_an_administrator() {
+    let (Some(a), Some(b)) = (place().await, place().await) else {
+        return;
+    };
+    link(&a, &b).await;
+    let added = "~/.config/from-a/".to_string();
+    let mut paths = profile_paths(&a).await;
+    paths.push(added.clone());
+    set_profile_paths(&a, &paths).await;
+    eventually("b to take a's path", || async {
+        profile_paths(&b).await.contains(&added).then_some(())
+    })
+    .await;
+
+    let kept: Vec<String> = profile_paths(&b)
+        .await
+        .into_iter()
+        .filter(|x| *x != added)
+        .collect();
+    set_profile_paths(&b, &kept).await;
+    eventually("a to lose the path b removed", || async {
+        (!profile_paths(&a).await.contains(&added)).then_some(())
+    })
+    .await;
+
+    b.client
+        .set_link_sharing(&body(json!({ "unshared": ["profile"] })))
+        .await
+        .expect("leaving the profile out");
+    let later = "~/.config/later/".to_string();
+    let mut paths = profile_paths(&a).await;
+    paths.push(later.clone());
+    set_profile_paths(&a, &paths).await;
+    a.client
+        .add_login_key(&body(
+            json!({ "public_key": format!("{LOGIN_KEY} laptop") }),
+        ))
+        .await
+        .expect("a sign-in key");
+    eventually("b to take the key, made after the path", || async {
+        let keys = b.client.list_login_keys().await.ok()?.into_inner().items;
+        (!keys.is_empty()).then_some(())
+    })
+    .await;
+    assert!(
+        !profile_paths(&b).await.contains(&later),
+        "b leaves the profile out"
+    );
+}
+
+/// A place that leaves files out is sent none, as they are written or on
+/// connecting; sharing them again, it takes what it lacks.
+#[tokio::test]
+async fn a_place_that_leaves_files_out_takes_none() {
+    let (Some(a), Some(b)) = (place().await, place().await) else {
+        return;
+    };
+    b.client
+        .set_link_sharing(&body(json!({ "unshared": ["files"] })))
+        .await
+        .expect("leaving files out");
+    link(&a, &b).await;
+    let (ca, cb) = (profile_copy(&a).await, profile_copy(&b).await);
+    put(&a, &ca, "~/.gitconfig", "[user]\n\tname = a\n").await;
+    a.client
+        .add_login_key(&body(
+            json!({ "public_key": format!("{LOGIN_KEY} laptop") }),
+        ))
+        .await
+        .expect("a sign-in key");
+    eventually("b to take the key, made after the file", || async {
+        let keys = b.client.list_login_keys().await.ok()?.into_inner().items;
+        (!keys.is_empty()).then_some(())
+    })
+    .await;
+    // A file goes as soon as it is written, on its own.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(content(&b, &cb, "~/.gitconfig").await, None);
+
+    b.client
+        .set_link_sharing(&body(json!({ "unshared": [] })))
+        .await
+        .expect("sharing everything");
+    eventually("b to take a's file", || async {
+        (content(&b, &cb, "~/.gitconfig").await? == "[user]\n\tname = a\n").then_some(())
+    })
+    .await;
+}

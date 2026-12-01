@@ -87,10 +87,43 @@ const DEFAULT: &str = "default";
 const TEMPLATE: &str = "template";
 const IMAGE: &str = crate::linkimages::KIND;
 const IMAGE_TAG: &str = crate::linkimages::TAG_KIND;
+/// One of the profile's paths, by the path.
+const PROFILE_PATH: &str = "profile_path";
 
-/// The kinds of record this place holds: SSH keys only with a secret key
-/// to seal them, and image repositories only with a registry.
-fn kinds(here: &Here) -> Vec<&'static str> {
+/// What a person chooses, place by place, to leave out of what the place
+/// shares with their others (`link_settings.unshared`): each a group of
+/// kinds of record, and for files and images what they hold besides.
+pub const FILES: &str = "files";
+pub const PROFILE: &str = "profile";
+pub const TEMPLATES: &str = "templates";
+pub const IMAGES: &str = "images";
+pub const KEYS: &str = "keys";
+pub const SETTINGS: &str = "settings";
+pub const SHARES: [&str; 6] = [FILES, PROFILE, TEMPLATES, IMAGES, KEYS, SETTINGS];
+
+/// Which choice shares a kind of record; none for what every link
+/// carries (the bandwidth limit, which paces the link itself).
+fn share_of(kind: &str) -> Option<&'static str> {
+    match kind {
+        PACK | COPY | DEFAULT => Some(FILES),
+        PROFILE_PATH => Some(PROFILE),
+        TEMPLATE => Some(TEMPLATES),
+        IMAGE | IMAGE_TAG => Some(IMAGES),
+        LOGIN_KEY | SSH_KEY => Some(KEYS),
+        THEME => Some(SETTINGS),
+        _ => None,
+    }
+}
+
+/// Whether a link leaving out the choices given carries a kind of record.
+pub fn carried(kind: &str, unshared: &[String]) -> bool {
+    share_of(kind).is_none_or(|s| !unshared.iter().any(|u| u == s))
+}
+
+/// The kinds of record this place holds of a person: SSH keys only with a
+/// secret key to seal them, image repositories only with a registry, and
+/// the profile's paths only for an administrator, who may change them.
+async fn kinds(tx: &mut Tx, here: &Here<'_>, user: Uuid) -> Result<Vec<&'static str>> {
     let mut k = vec![THEME, LOGIN_KEY, PACK, COPY, SENDING, DEFAULT, TEMPLATE];
     if here.sealer.is_some() {
         k.push(SSH_KEY);
@@ -99,7 +132,10 @@ fn kinds(here: &Here) -> Vec<&'static str> {
         k.push(IMAGE);
         k.push(IMAGE_TAG);
     }
-    k
+    if tx.user(user).await?.is_some_and(|u| u.is_admin) {
+        k.push(PROFILE_PATH);
+    }
+    Ok(k)
 }
 
 /// Whether a place speaking link level takes records of kind: image
@@ -201,9 +237,10 @@ async fn snapshot(
     user: Uuid,
 ) -> Result<HashMap<(String, String), Value>> {
     let mut out = HashMap::new();
+    let me = tx.user(user).await?;
     // The default theme is no record, so a theme chosen in one place is
     // not undone by another place that never had one chosen.
-    if let Some(u) = tx.user(user).await?
+    if let Some(u) = &me
         && u.theme != "system"
     {
         out.insert((THEME.into(), THEME.into()), json!({ "theme": u.theme }));
@@ -244,6 +281,20 @@ async fn snapshot(
     let paths = tx.pack_paths().await?;
     let packs = tx.packs().await?;
     let copies = tx.copies().await?;
+    // The profile's paths, each a record of its own, so a path added in
+    // one place and another in the other are both kept: an
+    // administrator's, who may change them.
+    if me.as_ref().is_some_and(|u| u.is_admin)
+        && let Some(profile) = packs.iter().find(|p| p.builtin)
+    {
+        for x in paths.iter().filter(|x| x.pack_id == profile.id) {
+            let mut body = json!({ "sensitive": x.sensitive });
+            if let Some(n) = x.send_every {
+                body["send_every"] = json!(n);
+            }
+            out.insert((PROFILE_PATH.into(), x.path.clone()), body);
+        }
+    }
     // The copy the person uses of a pack by default, when it is one that
     // travels: a shared copy of theirs, of the profile or a pack of
     // theirs. Their own copy is the default without one.
@@ -369,7 +420,7 @@ async fn next_hlc(tx: &mut Tx) -> Result<i64> {
 /// place. Gives whether there were any. The caller holds the person's
 /// records (`lock_link_records`).
 pub async fn scan(tx: &mut Tx, here: &Here<'_>, user: Uuid) -> Result<bool> {
-    let kinds = kinds(here);
+    let kinds = kinds(tx, here, user).await?;
     let now = snapshot(tx, here, user).await?;
     let known: HashMap<(String, String), LinkRecord> = tx
         .link_records(user)
@@ -514,7 +565,7 @@ pub async fn exchange(
 /// version is written to its table and becomes this place's version.
 /// Gives how many were taken. The caller holds the person's records.
 pub async fn accept(tx: &mut Tx, here: &Here<'_>, user: Uuid, records: &[Record]) -> Result<usize> {
-    let kinds = kinds(here);
+    let kinds = kinds(tx, here, user).await?;
     let mine: HashMap<(String, String), LinkRecord> = tx
         .link_records(user)
         .await?
@@ -780,6 +831,39 @@ async fn apply(
                 done.adjusted.push((TEMPLATE, tid));
             }
             Ok(written)
+        }
+        PROFILE_PATH => {
+            if !tx.user(user).await?.is_some_and(|u| u.is_admin)
+                || crate::packs::check_path(id).is_err()
+            {
+                return Ok(false);
+            }
+            let Some(profile) = tx.packs().await?.into_iter().find(|p| p.builtin) else {
+                return Ok(false);
+            };
+            let mut paths: Vec<PackPath> = tx
+                .pack_paths()
+                .await?
+                .into_iter()
+                .filter(|x| x.pack_id == profile.id && x.path != id)
+                .collect();
+            if let Some(b) = body {
+                if paths.len() >= crate::packs::MAX_PATHS {
+                    return Ok(false);
+                }
+                paths.push(PackPath {
+                    pack_id: profile.id,
+                    path: id.to_string(),
+                    sensitive: b["sensitive"].as_bool().unwrap_or(false),
+                    send_every: b["send_every"]
+                        .as_i64()
+                        .filter(|n| (0..=i64::from(crate::packs::MAX_SEND_EVERY)).contains(n))
+                        .map(|n| n as i32),
+                });
+                paths.sort_by(|a, b| a.path.cmp(&b.path));
+            }
+            tx.set_pack_paths(profile.id, &paths).await?;
+            Ok(true)
         }
         SENDING => {
             let bandwidth = body.map_or(0, |b| b["bandwidth"].as_i64().unwrap_or(0).max(0));

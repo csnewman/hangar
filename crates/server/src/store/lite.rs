@@ -25,7 +25,13 @@ use super::json::State;
 use super::{Error, Mark, Result};
 
 /// The migrations, in order: each file's version is its name's number.
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../../migrations-sqlite/0001_init.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../../migrations-sqlite/0001_init.sql")),
+    (
+        2,
+        include_str!("../../migrations-sqlite/0002_link_unshared.sql"),
+    ),
+];
 
 /// How many transactions read at once.
 const READERS: u32 = 8;

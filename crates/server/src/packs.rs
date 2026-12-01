@@ -34,7 +34,7 @@ pub const HOME: &str = "~/";
 /// Starts a path left out of a shared directory.
 pub const EXCLUDE: &str = "!";
 
-const MAX_PATHS: usize = 64;
+pub const MAX_PATHS: usize = 64;
 const MAX_FILE_SIZE: usize = 4 << 20;
 const MAX_COPY_SIZE: u64 = 64 << 20;
 
@@ -158,7 +158,7 @@ pub fn valid_key(p: &str) -> bool {
 }
 
 /// Why a path cannot be one of a pack's, if it cannot.
-fn check_path(p: &str) -> Result<(), String> {
+pub fn check_path(p: &str) -> Result<(), String> {
     let x = p.strip_prefix(EXCLUDE).unwrap_or(p);
     let bare = x.strip_suffix('/').unwrap_or(x);
     if !valid_key(bare) || x.ends_with("//") {

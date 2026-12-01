@@ -112,6 +112,59 @@ impl Tx {
         Ok(found.unwrap_or(0))
     }
 
+    /// What of a person's records and files this place leaves out of
+    /// what it shares with the places they link (`linksync::SHARES`).
+    pub async fn link_unshared(&mut self, user: Uuid) -> Result<Vec<String>> {
+        Ok(match &mut self.inner {
+            Backend::Pg(tx) => {
+                let found: Option<Vec<String>> =
+                    sqlx::query_scalar("SELECT unshared FROM link_settings WHERE user_id = $1")
+                        .bind(user)
+                        .fetch_optional(&mut **tx)
+                        .await?;
+                found.unwrap_or_default()
+            }
+            Backend::Lite(tx) => {
+                let found: Option<String> =
+                    sqlx::query_scalar("SELECT unshared FROM link_settings WHERE user_id = $1")
+                        .bind(user)
+                        .fetch_optional(&mut **tx)
+                        .await?;
+                found
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default()
+            }
+        })
+    }
+
+    pub async fn set_link_unshared(&mut self, user: Uuid, unshared: &[String]) -> Result<()> {
+        match &mut self.inner {
+            Backend::Pg(tx) => {
+                sqlx::query(
+                    "INSERT INTO link_settings (user_id, unshared) VALUES ($1, $2)
+                     ON CONFLICT (user_id) DO UPDATE SET unshared = EXCLUDED.unshared",
+                )
+                .bind(user)
+                .bind(unshared)
+                .execute(&mut **tx)
+                .await?;
+            }
+            Backend::Lite(tx) => {
+                let text =
+                    serde_json::to_string(unshared).map_err(|e| super::Error(e.to_string()))?;
+                sqlx::query(
+                    "INSERT INTO link_settings (user_id, unshared) VALUES ($1, $2)
+                     ON CONFLICT (user_id) DO UPDATE SET unshared = EXCLUDED.unshared",
+                )
+                .bind(user)
+                .bind(text)
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn set_link_bandwidth(&mut self, user: Uuid, bandwidth: i64) -> Result<()> {
         match &mut self.inner {
             Backend::Pg(tx) => {

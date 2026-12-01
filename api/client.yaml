@@ -342,6 +342,27 @@ paths:
         "400": { $ref: "#/components/responses/Invalid" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
+  /me/link-sharing:
+    put:
+      operationId: setLinkSharing
+      summary: >-
+        What this place leaves out of what it shares with the places the
+        user links, and takes from them. The setting is this place's own;
+        the user's connections to their places start again with it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LinkSharing" }
+      responses:
+        "200":
+          description: The setting.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LinkSharing" }
+        "400": { $ref: "#/components/responses/Invalid" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
   /me/ssh-keys:
     get:
       operationId: listSSHKeys
@@ -2186,6 +2207,33 @@ components:
           description: >-
             How fast this place sends the person's files to each linked
             place, in bytes a second; absent or 0 is no limit.
+        unshared:
+          type: array
+          items: { $ref: "#/components/schemas/LinkShare" }
+          description: >-
+            What this place leaves out of what it shares with the person's
+            linked places; absent or empty is everything.
+
+    LinkShare:
+      type: string
+      enum: [files, profile, templates, images, keys, settings]
+      description: >-
+        What linked places share, chosen apart: files (the person's own
+        packs with their paths, the copies they own and the files of their
+        copies), profile (the paths of the profile, between places where
+        they are an administrator), templates (their own), images (their
+        own repositories), keys (SSH and sign-in keys) and settings (the
+        theme).
+
+    LinkSharing:
+      type: object
+      required: [unshared]
+      additionalProperties: false
+      properties:
+        unshared:
+          type: array
+          items: { $ref: "#/components/schemas/LinkShare" }
+          description: What this place leaves out; empty is everything.
 
     LinkSettings:
       type: object

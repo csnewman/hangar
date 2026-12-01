@@ -24,6 +24,7 @@ pub fn routes() -> Router<Shared> {
         .route("/me/links", get(list_links))
         .route("/me/links/{place}", put(put_link).delete(delete_link))
         .route("/me/link-settings", put(set_link_settings))
+        .route("/me/link-sharing", put(set_link_sharing))
         .route("/me/links/{place}/relay", get(relay_link))
 }
 
@@ -58,6 +59,7 @@ async fn list_links(State(app): State<Shared>, s: Signed) -> Result<Json<types::
     let person = tx.person(s.principal.user_id).await?;
     let links = tx.links(Some(s.principal.user_id)).await?;
     let bandwidth = tx.link_bandwidth(s.principal.user_id).await?;
+    let unshared = shares(tx.link_unshared(s.principal.user_id).await?);
     Ok(Json(types::Links {
         place: types::LinkPlace {
             id: place.id.to_string(),
@@ -70,6 +72,37 @@ async fn list_links(State(app): State<Shared>, s: Signed) -> Result<Json<types::
         items: links.into_iter().map(link_spec).collect(),
         next: None,
         bandwidth: Some(bandwidth).filter(|b| *b > 0),
+        unshared,
+    }))
+}
+
+/// What a place leaves out, as the API names it, in `SHARES`' order.
+fn shares(unshared: Vec<String>) -> Vec<types::LinkShare> {
+    crate::linksync::SHARES
+        .iter()
+        .filter(|s| unshared.iter().any(|u| u == *s))
+        .filter_map(|s| s.parse().ok())
+        .collect()
+}
+
+async fn set_link_sharing(
+    State(app): State<Shared>,
+    s: Signed,
+    Body(b): Body<types::LinkSharing>,
+) -> Result<Json<types::LinkSharing>, ApiError> {
+    let user = s.principal.user_id;
+    let unshared: Vec<String> = crate::linksync::SHARES
+        .iter()
+        .filter(|x| b.unshared.iter().any(|u| u.to_string() == **x))
+        .map(|x| x.to_string())
+        .collect();
+    let mut tx = app.store.begin().await?;
+    tx.set_link_unshared(user, &unshared).await?;
+    tx.commit().await?;
+    // Each connection says what it shares as it starts.
+    app.link_conns.reconnect(user);
+    Ok(Json(types::LinkSharing {
+        unshared: shares(unshared),
     }))
 }
 
