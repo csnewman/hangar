@@ -1252,7 +1252,15 @@ async fn a_template_names_each_places_copy_of_its_image() {
     })
     .await;
 
-    // Neither place takes the other's naming for a change of its own.
+    // Neither place takes the other's naming for a change of its own. Each
+    // time is as the place stored it, which may be coarser than the time
+    // it answered the template's making with.
+    let first = a
+        .admin
+        .get_template(&made.id)
+        .await
+        .expect("a's")
+        .into_inner();
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     let (here, again) = (
         a.admin
@@ -1267,7 +1275,7 @@ async fn a_template_names_each_places_copy_of_its_image() {
             .into_inner(),
     );
     assert_eq!(*here.spec.image, image(&a));
-    assert_eq!(here.updated_at, made.updated_at, "a's settled");
+    assert_eq!(here.updated_at, first.updated_at, "a's settled");
     assert_eq!(again.updated_at, there.updated_at, "b's settled");
 
     let mut changed = hangar_suite::machine("Tooling", "private");
