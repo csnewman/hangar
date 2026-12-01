@@ -442,7 +442,7 @@ impl ThisHangarView {
         match r {
             Ok(id) => {
                 if id != old {
-                    self.places.update(cx, |p, cx| p.forget(&old, cx));
+                    self.places.update(cx, |p, cx| p.moved(&old, &id, cx));
                     self.place = id;
                 }
                 self.done.push(said.to_string());

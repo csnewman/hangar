@@ -181,3 +181,63 @@ fn settings_change_only_when_applied(cx: &mut TestAppContext) {
     places.read_with(cx, |p, _| assert!(p.list().is_empty(), "the place removed"));
     assert_eq!(tokens.get("127.0.0.1:9"), None);
 }
+
+/// A place moved to another ID while Settings is open (a Hangar given a
+/// host name) keeps its position, its page and its token through Apply,
+/// and so does a place added meanwhile.
+#[gpui::test]
+fn places_moved_or_added_while_settings_are_open_are_kept(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    cx.update(hangar_app::shell::bind_keys);
+    cx.update(hangar_app::prefs::bind_keys);
+    let tokens = Arc::new(MemoryTokens::default());
+    let places = cx.new(|cx| Places::offline(tokens.clone(), cx));
+    places.update(cx, |p, cx| {
+        p.add_server("http://127.0.0.1:9", "hgr_a", cx).unwrap();
+        p.add_server("http://127.0.0.1:10", "hgr_b", cx).unwrap();
+    });
+    let (shell, cx) = cx.add_window_view(|window, cx| Shell::new(places.clone(), window, cx));
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.open_settings(Some(Page::Account("127.0.0.1:9".into())), window, cx)
+        })
+    });
+    let view = shell.read_with(cx, |s, _| s.settings()).unwrap();
+
+    // The first is added again at its host name and moved there, as This
+    // Hangar does when it gives a Hangar one; a third place is added.
+    places.update(cx, |p, cx| {
+        let to = p
+            .add_server("https://hangar.example.com", "hgr_a2", cx)
+            .unwrap();
+        p.moved("127.0.0.1:9", &to, cx);
+        p.add_server("http://127.0.0.1:11", "hgr_c", cx).unwrap();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.page(), &Page::Account("hangar.example.com".into()))
+    });
+    places.read_with(cx, |p, _| {
+        assert_eq!(
+            p.moved_to("127.0.0.1:9").as_deref(),
+            Some("hangar.example.com")
+        )
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            assert!(!v.changed(cx), "nothing to apply");
+            v.apply(window, cx);
+        })
+    });
+    let listed: Vec<String> = places.read_with(cx, |p, _| {
+        p.list().iter().map(|(c, _)| c.id.clone()).collect()
+    });
+    assert_eq!(
+        listed,
+        ["hangar.example.com", "127.0.0.1:10", "127.0.0.1:11"]
+    );
+    assert_eq!(tokens.get("hangar.example.com").as_deref(), Some("hgr_a2"));
+    assert_eq!(tokens.get("127.0.0.1:11").as_deref(), Some("hgr_c"));
+    assert_eq!(tokens.get("127.0.0.1:9"), None, "the old ID's token");
+}

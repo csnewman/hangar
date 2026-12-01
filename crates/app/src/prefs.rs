@@ -55,6 +55,24 @@ pub enum Page {
 }
 
 impl Page {
+    /// The same page of the place under the ID to.
+    fn of(&self, to: &str) -> Page {
+        let to = to.to_string();
+        match self {
+            Page::Hangar(_) => Page::Hangar(to),
+            Page::Account(_) => Page::Account(to),
+            Page::Templates(_) => Page::Templates(to),
+            Page::PlacePacks(_) => Page::PlacePacks(to),
+            Page::Teams(_) => Page::Teams(to),
+            Page::Images(_) => Page::Images(to),
+            Page::Users(_) => Page::Users(to),
+            Page::Workers(_) => Page::Workers(to),
+            Page::Audit(_) => Page::Audit(to),
+            Page::Browser(_) => Page::Browser(to),
+            other => other.clone(),
+        }
+    }
+
     /// The place a page is of, if it is a place's.
     pub fn place(&self) -> Option<&str> {
         match self {
@@ -283,6 +301,27 @@ struct PlaceRow {
     removed: bool,
 }
 
+/// A row of the Places page.
+fn place_row(
+    id: String,
+    url: String,
+    name: String,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> PlaceRow {
+    let input = cx.new(|cx| {
+        let mut s = InputState::new(window, cx);
+        s.set_value(name, window, cx);
+        s
+    });
+    PlaceRow {
+        id,
+        url,
+        name: input,
+        removed: false,
+    }
+}
+
 pub struct SettingsView {
     places: Entity<Places>,
     draft: Values,
@@ -350,27 +389,8 @@ impl SettingsView {
                     cx.notify();
                 }
             }),
-            // A place removed while the window is open (This Hangar's
-            // Remove) leaves its rows and pages.
-            cx.observe(&places, |this, places, cx| {
-                let places = places.read(cx);
-                let gone = |id: &str| places.get(id).is_none();
-                let before = this.rows.len();
-                this.rows.retain(|r| !gone(&r.id));
-                this.accounts.retain(|(id, _)| !gone(id));
-                this.hangars.retain(|(id, _)| !gone(id));
-                this.place_views
-                    .retain(|(pg, _)| pg.place().is_none_or(|id| !gone(id)));
-                let mut moved = false;
-                if let Some(id) = this.page.place()
-                    && gone(id)
-                {
-                    this.page = Page::Places;
-                    moved = true;
-                }
-                if moved || this.rows.len() != before {
-                    cx.notify();
-                }
+            cx.observe_in(&places, window, |this, _, window, cx| {
+                this.follow_places(window, cx)
             }),
         ];
         let mut view = SettingsView {
@@ -395,29 +415,95 @@ impl SettingsView {
         view
     }
 
-    fn place_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<PlaceRow> {
-        let list: Vec<(String, String, String)> = self
-            .places
+    /// The places' ID, address and name, in order.
+    fn listed(&self, cx: &App) -> Vec<(String, String, String)> {
+        self.places
             .read(cx)
             .list()
             .iter()
             .map(|(c, _)| (c.id.clone(), c.url.clone(), c.name.clone()))
-            .collect();
-        list.into_iter()
-            .map(|(id, url, name)| {
-                let input = cx.new(|cx| {
-                    let mut s = InputState::new(window, cx);
-                    s.set_value(name, window, cx);
-                    s
-                });
-                PlaceRow {
-                    id,
-                    url,
-                    name: input,
-                    removed: false,
-                }
-            })
             .collect()
+    }
+
+    fn place_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<PlaceRow> {
+        self.listed(cx)
+            .into_iter()
+            .map(|(id, url, name)| place_row(id, url, name, window, cx))
+            .collect()
+    }
+
+    /// Follows the places as they change while the window is open, so
+    /// Apply keeps what is there: a place removed (This Hangar's Remove)
+    /// leaves its rows and pages, one moved to another ID (a Hangar given
+    /// a host name) keeps its row and page under that, and one added gets
+    /// a row.
+    fn follow_places(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let places = self.places.clone();
+        // Where a place this window has is listed: its own ID, the one it
+        // moved to, or nowhere.
+        let now = |id: &str, cx: &App| {
+            let p = places.read(cx);
+            match p.get(id) {
+                Some(_) => Some(id.to_string()),
+                None => p.moved_to(id),
+            }
+        };
+        let before = self.held();
+        let listed = self.listed(cx);
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.retain_mut(|r| match now(&r.id, cx) {
+            Some(id) => {
+                if id != r.id {
+                    if let Some((_, url, _)) = listed.iter().find(|(l, _, _)| *l == id) {
+                        r.url = url.clone();
+                    }
+                    r.id = id;
+                }
+                true
+            }
+            None => false,
+        });
+        for (i, (id, url, name)) in listed.into_iter().enumerate() {
+            if !rows.iter().any(|r| r.id == id) {
+                let row = place_row(id, url, name, window, cx);
+                rows.insert(i.min(rows.len()), row);
+            }
+        }
+        self.rows = rows;
+        // A place's pages other than This Hangar's hold the ID they were
+        // made for, so one moved is made again for its new ID.
+        let same = |id: &str, cx: &App| now(id, cx).as_deref() == Some(id);
+        self.accounts.retain(|(id, _)| same(id, cx));
+        self.place_views
+            .retain(|(pg, _)| pg.place().is_none_or(|id| same(id, cx)));
+        // This Hangar's page follows its place itself as it moves it.
+        self.hangars.retain_mut(|(id, _)| match now(id, cx) {
+            Some(to) => {
+                *id = to;
+                true
+            }
+            None => false,
+        });
+        if let Some(id) = self.page.place() {
+            self.page = match now(id, cx) {
+                Some(to) => self.page.of(&to),
+                None => Page::Places,
+            };
+        }
+        if self.held() != before {
+            cx.notify();
+        }
+    }
+
+    /// The places this window has rows and pages for, and the page shown.
+    fn held(&self) -> (Vec<String>, Vec<String>, Vec<String>, Vec<Page>, Page) {
+        (
+            self.rows.iter().map(|r| r.id.clone()).collect(),
+            self.accounts.iter().map(|(id, _)| id.clone()).collect(),
+            self.hangars.iter().map(|(id, _)| id.clone()).collect(),
+            self.place_views.iter().map(|(pg, _)| pg.clone()).collect(),
+            self.page.clone(),
+        )
     }
 
     pub fn page(&self) -> &Page {

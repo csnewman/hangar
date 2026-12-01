@@ -33,6 +33,9 @@ pub struct Places {
     saving: Option<Task<()>>,
     /// Whether places connect: not for one made by offline.
     connects: bool,
+    /// Places moved to another ID this run (from, to), for views that
+    /// still hold the one they had.
+    moves: Vec<(String, String)>,
     /// A failed action, to be shown.
     pub error: Option<String>,
 }
@@ -70,6 +73,7 @@ impl Places {
             tokens,
             transient: transient_ids,
             connects: true,
+            moves: vec![],
             places: vec![],
             links: vec![],
             updates: tx,
@@ -313,6 +317,42 @@ impl Places {
             .map(|(c, _)| (c.id.clone(), c.name.clone()))
             .collect();
         self.arrange(&keep, cx);
+    }
+
+    /// Moves a place to the ID it was added again under, as a Hangar given
+    /// a host name is reached at it: the place under to takes from's
+    /// position in the list and its name, and from is forgotten.
+    pub fn moved(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        if from == to || self.get(from).is_none() || self.get(to).is_none() {
+            return;
+        }
+        let list: Vec<(String, String)> = self
+            .places
+            .iter()
+            .filter(|(c, _)| c.id != to)
+            .map(|(c, _)| {
+                if c.id == from {
+                    (to.to_string(), c.name.clone())
+                } else {
+                    (c.id.clone(), String::new())
+                }
+            })
+            .collect();
+        for m in &mut self.moves {
+            if m.1 == from {
+                m.1 = to.to_string();
+            }
+        }
+        self.moves.retain(|(f, t)| f != t && f != from);
+        self.moves.push((from.to_string(), to.to_string()));
+        self.arrange(&list, cx);
+    }
+
+    /// The ID the place once under id was moved to, while a place is
+    /// listed under it.
+    pub fn moved_to(&self, id: &str) -> Option<String> {
+        let (_, to) = self.moves.iter().find(|(f, _)| f == id)?;
+        self.get(to).map(|_| to.clone())
     }
 
     /// The access token the app signs in to a place with.
