@@ -125,7 +125,11 @@ impl Client {
     }
 
     async fn connect(&self) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
-        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        let tcp = TcpStream::connect((self.host.as_str(), self.port))
+            .await
+            .map_err(|e| {
+                io::Error::new(e.kind(), format!("proxmox at {}: {e}", self.host_header()))
+            })?;
         tcp.set_nodelay(true)?;
         let name =
             rustls::pki_types::ServerName::try_from(self.host.clone()).map_err(io::Error::other)?;

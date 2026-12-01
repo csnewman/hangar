@@ -556,6 +556,33 @@ impl Proxmox {
         format!("/nodes/{}/qemu/{id}/{rest}", enc(node))
     }
 
+    /// The API's URL for a worker in a VM here. A host name is one this
+    /// side's DNS answers for, which a VM's need not (a VPN's, say), so it
+    /// is given the address the node answering says is its own; the
+    /// certificate is pinned, so no name is needed. The URL as it is when
+    /// it names an address, or the node does not say.
+    async fn url_from_vms(&self) -> String {
+        let Ok((host, port)) = host_port(&self.url) else {
+            return self.url.clone();
+        };
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return self.url.clone();
+        }
+        let Ok(status) = self.client.get("/cluster/status").await else {
+            return self.url.clone();
+        };
+        let own = status.as_array().into_iter().flatten().find_map(|e| {
+            (e["type"] == "node" && e["local"].as_u64() == Some(1))
+                .then(|| e["ip"].as_str()?.parse::<std::net::IpAddr>().ok())
+                .flatten()
+        });
+        match own {
+            Some(std::net::IpAddr::V4(a)) => format!("https://{a}:{port}"),
+            Some(std::net::IpAddr::V6(a)) => format!("https://[{a}]:{port}"),
+            None => self.url.clone(),
+        }
+    }
+
     /// The token's privileges on path, as Proxmox works them out.
     async fn privileges(&self, path: &str) -> io::Result<BTreeSet<String>> {
         let v = self
@@ -1043,7 +1070,7 @@ impl Proxmox {
         let settings = json!({
             "node": plan.prefix,
             "proxmox": {
-                "url": self.url,
+                "url": self.url_from_vms().await,
                 "token": self.token,
                 "fingerprint": self.fingerprint,
                 "node": plan.node,
