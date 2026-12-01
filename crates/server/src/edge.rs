@@ -96,11 +96,13 @@ fn resolver(
     match &tls.certs {
         Certs::Files { cert, key } => {
             let files = crate::certs::Files::load(cert, key)?;
-            let mut hosts = vec![
-                public.host.clone(),
-                public.name("env000000"),
-                public.name("app-env000000"),
-            ];
+            let mut hosts = vec![public.host.clone()];
+            // An address has no names beneath it for environments' pages,
+            // so no certificate could cover them.
+            if public.hostname().parse::<std::net::IpAddr>().is_err() {
+                hosts.push(public.name("env000000"));
+                hosts.push(public.name("app-env000000"));
+            }
             hosts.extend(crate::registry::host(app));
             files.warn_uncovered(&hosts);
             Ok(Arc::new(files))

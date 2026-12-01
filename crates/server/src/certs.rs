@@ -82,6 +82,17 @@ fn leaf(der: &CertificateDer<'_>) -> Result<Leaf, String> {
             .iter()
             .filter_map(|n| match n {
                 x509_parser::extensions::GeneralName::DNSName(d) => Some(d.to_lowercase()),
+                // An address, as a certificate made for a server reached
+                // at one names it.
+                x509_parser::extensions::GeneralName::IPAddress(ip) => match ip.len() {
+                    4 => <[u8; 4]>::try_from(*ip)
+                        .ok()
+                        .map(|b| std::net::Ipv4Addr::from(b).to_string()),
+                    16 => <[u8; 16]>::try_from(*ip)
+                        .ok()
+                        .map(|b| std::net::Ipv6Addr::from(b).to_string()),
+                    _ => None,
+                },
                 _ => None,
             })
             .collect(),
