@@ -1222,6 +1222,68 @@ async fn a_persons_template_follows_them() {
     .await;
 }
 
+/// A person's template naming one of their own images names, in the
+/// place it reaches, that place's copy: its registry and their namespace
+/// there, either way; and it settles, neither place sending it again.
+#[tokio::test]
+async fn a_template_names_each_places_copy_of_its_image() {
+    let (Some(a), Some(b)) = (place_with_blobs().await, place_with_blobs().await) else {
+        return;
+    };
+    push_image(&registry(&a), "admin/tool", "v1", b"a tool's layer").await;
+    let image = |p: &Place| {
+        format!(
+            "registry.hangar.localhost:{}/admin/tool:v1",
+            p.server.port()
+        )
+    };
+    let mut t = hangar_suite::machine("Tooling", "private");
+    t["spec"]["image"] = json!(image(&a));
+    let made = a
+        .admin
+        .create_template(&body(t))
+        .await
+        .expect("a template")
+        .into_inner();
+    link(&a, &b).await;
+    let there = eventually("b to name its own copy", || async {
+        let t = b.admin.get_template(&made.id).await.ok()?.into_inner();
+        (*t.spec.image == image(&b)).then_some(t)
+    })
+    .await;
+
+    // Neither place takes the other's naming for a change of its own.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let (here, again) = (
+        a.admin
+            .get_template(&made.id)
+            .await
+            .expect("a's")
+            .into_inner(),
+        b.admin
+            .get_template(&made.id)
+            .await
+            .expect("b's")
+            .into_inner(),
+    );
+    assert_eq!(*here.spec.image, image(&a));
+    assert_eq!(here.updated_at, made.updated_at, "a's settled");
+    assert_eq!(again.updated_at, there.updated_at, "b's settled");
+
+    let mut changed = hangar_suite::machine("Tooling", "private");
+    changed["description"] = json!("changed in b");
+    changed["spec"]["image"] = json!(image(&b));
+    b.admin
+        .update_template(&made.id, &body(changed))
+        .await
+        .expect("changing it in b");
+    eventually("a to take the change, naming its own copy", || async {
+        let t = a.admin.get_template(&made.id).await.ok()?.into_inner();
+        (t.description == "changed in b" && *t.spec.image == image(&a)).then_some(())
+    })
+    .await;
+}
+
 /// A pack can be kept from a linked place: left out, the place hides it
 /// and loses its files, and later changes do not reach it; put back, it
 /// has both again.

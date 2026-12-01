@@ -401,6 +401,7 @@ fn here<'a>(app: &'a App, place: &Place) -> Here<'a> {
         sealer: app.cfg.sealer.as_deref(),
         root: &app.root,
         images: app.cfg.registry && app.blobs.is_some(),
+        registry: crate::registry::host(app),
     }
 }
 

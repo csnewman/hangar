@@ -33,6 +33,8 @@ pub struct Here<'a> {
     pub root: &'a Root,
     /// Whether it holds image repositories: it runs a registry.
     pub images: bool,
+    /// The registry's host, when it holds image repositories.
+    pub registry: Option<String>,
 }
 
 /// A record's version, as one place tells another.
@@ -120,6 +122,26 @@ fn rank(kind: &str) -> u8 {
         IMAGE_TAG => 6,
         _ => 0,
     }
+}
+
+/// Where the person's own image repositories are named here: the
+/// registry's host and their namespace, when this place holds images.
+async fn own_images(tx: &mut Tx, here: &Here<'_>, user: Uuid) -> Result<Option<String>> {
+    let Some(host) = here.registry.as_deref().filter(|_| here.images) else {
+        return Ok(None);
+    };
+    Ok(tx
+        .user(user)
+        .await?
+        .map(|u| format!("{host}/{}", u.username)))
+}
+
+/// What an image reference names below prefix (a registry's host and a
+/// namespace), the host's case aside.
+fn below<'a>(image: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = image.get(..prefix.len())?;
+    let rest = image[prefix.len()..].strip_prefix('/')?;
+    (head.eq_ignore_ascii_case(prefix) && !rest.is_empty()).then_some(rest)
 }
 
 /// Whether a pack is one of the person's own, which linked places share.
@@ -250,6 +272,7 @@ async fn snapshot(
     // The person's own templates. The profile is named as such: its ID is
     // each place's own.
     let profile = packs.iter().find(|p| p.builtin).map(|p| p.id.to_string());
+    let images = own_images(tx, here, user).await?;
     for t in tx.templates().await? {
         if t.owner_id != user || t.team_id.is_some() {
             continue;
@@ -262,15 +285,23 @@ async fn snapshot(
                 }
             }
         }
-        out.insert(
-            (TEMPLATE.into(), t.id.to_string()),
-            json!({
-                "name": t.name,
-                "description": t.description,
-                "visibility": t.visibility,
-                "spec": spec,
-            }),
-        );
+        let mut body = json!({
+            "name": t.name,
+            "description": t.description,
+            "visibility": t.visibility,
+            "spec": spec,
+        });
+        // An image of the person's own repositories here is named at this
+        // place's registry and in their namespace here, which another place
+        // names its own copy otherwise: the record says which part that is.
+        if let Some(own) = &images
+            && spec["image"]
+                .as_str()
+                .is_some_and(|i| below(i, own).is_some())
+        {
+            body["images"] = json!(own);
+        }
+        out.insert((TEMPLATE.into(), t.id.to_string()), body);
     }
     if here.images {
         for (kind, id, body) in crate::linkimages::records(tx, here.root, user).await? {
@@ -493,7 +524,7 @@ pub async fn accept(tx: &mut Tx, here: &Here<'_>, user: Uuid, records: &[Record]
     let mut taken = 0;
     let mut removed_copies = vec![];
     let mut cleared_copies = vec![];
-    let mut renamed = vec![];
+    let mut adjusted = vec![];
     // Deletions last: a pack merged into another is deleted once the
     // other has taken its copies.
     let mut records: Vec<&Record> = records.iter().collect();
@@ -515,7 +546,7 @@ pub async fn accept(tx: &mut Tx, here: &Here<'_>, user: Uuid, records: &[Record]
         let mut done = Applied {
             removed_copies: &mut removed_copies,
             cleared_copies: &mut cleared_copies,
-            renamed: &mut renamed,
+            adjusted: &mut adjusted,
         };
         if !apply(tx, here, user, &v.kind, &v.id, body, &mut done).await? {
             continue;
@@ -536,13 +567,14 @@ pub async fn accept(tx: &mut Tx, here: &Here<'_>, user: Uuid, records: &[Record]
         .await?;
         taken += 1;
     }
-    // A pack renamed apart from another of its name is renamed the same
-    // way in every place that holds both, so the name is no change of
-    // this place's: its version stays, holding the name.
-    if !renamed.is_empty() {
+    // A record taken as this place holds it otherwise (a pack or template
+    // renamed apart from another of its name, the same way in every place
+    // that holds both; a template naming this place's registry) is no
+    // change of this place's: its version stays, holding what is here.
+    if !adjusted.is_empty() {
         let now = snapshot(tx, here, user).await?;
         let known = tx.link_records(user).await?;
-        for (kind, id) in renamed {
+        for (kind, id) in adjusted {
             let key = (kind.to_string(), id.to_string());
             if let (Some(body), Some(r)) = (
                 now.get(&key),
@@ -576,13 +608,13 @@ pub async fn accept(tx: &mut Tx, here: &Here<'_>, user: Uuid, records: &[Record]
 }
 
 /// What taking records leaves to do: the copies whose files to remove,
-/// and the packs renamed apart from another of their name.
+/// and the records taken as this place holds them otherwise.
 struct Applied<'a> {
     removed_copies: &'a mut Vec<Uuid>,
     /// Copies whose files go, their rows kept: their pack is for other
     /// places.
     cleared_copies: &'a mut Vec<Uuid>,
-    renamed: &'a mut Vec<(&'static str, Uuid)>,
+    adjusted: &'a mut Vec<(&'static str, Uuid)>,
 }
 
 /// Writes one record to its table, or deletes it (body None). False when
@@ -672,6 +704,14 @@ async fn apply(
                     }
                 }
             }
+            // An image of the person's own repositories where the record
+            // was made is named at this place's copy of it.
+            if let (Some(theirs), Some(own)) =
+                (b["images"].as_str(), own_images(tx, here, user).await?)
+                && let Some(rest) = spec["image"].as_str().and_then(|i| below(i, theirs))
+            {
+                spec["image"] = json!(format!("{own}/{rest}"));
+            }
             let visibility = match b["visibility"].as_str() {
                 Some(v @ ("private" | "shared")) => v.to_string(),
                 _ => "private".into(),
@@ -723,10 +763,10 @@ async fn apply(
                     if !tx.update_template(&renamed).await? {
                         return Ok(false);
                     }
-                    done.renamed.push((TEMPLATE, renamed.id));
+                    done.adjusted.push((TEMPLATE, renamed.id));
                 } else {
                     t.name = free;
-                    done.renamed.push((TEMPLATE, tid));
+                    done.adjusted.push((TEMPLATE, tid));
                 }
             }
             let written = if existing.is_some() {
@@ -734,6 +774,11 @@ async fn apply(
             } else {
                 tx.insert_template(&t).await?
             };
+            // What this place holds names its own registry where the
+            // record named another's, which is no change of this place's.
+            if written && !done.adjusted.contains(&(TEMPLATE, tid)) {
+                done.adjusted.push((TEMPLATE, tid));
+            }
             Ok(written)
         }
         SENDING => {
@@ -924,11 +969,11 @@ async fn apply(
                     if !tx.put_pack(&renamed, false).await? {
                         return Ok(false);
                     }
-                    done.renamed.push((PACK, other.id));
+                    done.adjusted.push((PACK, other.id));
                 } else {
                     pack.name = free;
                     pack.same_name = Some(other.id);
-                    done.renamed.push((PACK, pack_id));
+                    done.adjusted.push((PACK, pack_id));
                 }
             }
             if !tx.put_pack(&pack, existing.is_none()).await? {
