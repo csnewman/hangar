@@ -12,7 +12,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::popover::Popover;
-use gpui_component::{Sizable, h_flex, v_flex};
+use gpui_component::{Disableable as _, Sizable, h_flex, v_flex};
 use serde_json::{Value, json};
 
 use crate::languages::{Languages, ServerState};
@@ -25,6 +25,23 @@ const EVERY: Duration = Duration::from_secs(2);
 
 /// The most of a server's log the panel shows, its last lines.
 const LOG_LINES: usize = 400;
+
+/// The regions JetBrains offers Go by GoLand's terms for, and what it may
+/// be sent.
+const REGIONS: [(&str, &str); 7] = [
+    ("africa", "Africa"),
+    ("americas", "Americas"),
+    ("apac", "Asia (Except Mainland China)"),
+    ("china", "Mainland China"),
+    ("europe", "Europe"),
+    ("middle_east", "Middle East"),
+    ("oceania", "Oceania"),
+];
+const SHARING: [(&str, &str); 3] = [
+    ("none", "Don't Send"),
+    ("anonymous", "Send Anonymous Statistics"),
+    ("full", "Send Detailed Statistics"),
+];
 
 /// What the panel asks of the environment's tab.
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +132,15 @@ impl Render for ServerChip {
             (Some(k), Some(ServerState::Starting)) => {
                 (format!("{} starting…", k.1), String::new(), false)
             }
+            (Some(k), Some(ServerState::Unavailable(why))) if langs.coming(k) => (
+                if why.contains("downloading") {
+                    "Downloading Go by GoLand…".to_string()
+                } else {
+                    "Looking up Go by GoLand…".to_string()
+                },
+                format!("{why} Click for its progress."),
+                false,
+            ),
             (Some(k), Some(ServerState::Unavailable(why))) => (
                 format!("No {} server", k.1),
                 format!("{why} Click for details."),
@@ -168,6 +194,11 @@ pub struct LspPanel {
     info: Option<Value>,
     error: Option<String>,
     log: bool,
+    /// For Go: the server the settings choose, and the region and
+    /// statistics chosen for Go by GoLand's terms.
+    go_server: Option<String>,
+    region: Option<String>,
+    sharing: String,
     _poll: Task<()>,
 }
 
@@ -201,7 +232,7 @@ impl LspPanel {
                 cx.background_executor().timer(EVERY).await;
             }
         });
-        LspPanel {
+        let mut panel = LspPanel {
             chip,
             languages,
             workspace,
@@ -209,7 +240,315 @@ impl LspPanel {
             info: None,
             error: None,
             log: false,
+            go_server: None,
+            region: None,
+            sharing: "none".into(),
             _poll: poll,
+        };
+        if panel.key.1 == "go" {
+            panel.read_go(cx);
+        }
+        panel
+    }
+
+    /// Reads which server the settings choose for Go, and what was chosen
+    /// for Go by GoLand before.
+    fn read_go(&mut self, cx: &mut Context<Self>) {
+        let Some(code) = self.workspace.read(cx).code(&self.key.0) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let Ok(s) = code.call("settings.get", json!({})).await else {
+                return;
+            };
+            let _ = this.update(cx, |p, cx| {
+                p.go_server = Some(
+                    if s["goServer"] == "goland" {
+                        "goland"
+                    } else {
+                        "gopls"
+                    }
+                    .into(),
+                );
+                if let Some(r) = s["goland"]["region"].as_str() {
+                    p.region = Some(r.into());
+                }
+                if let Some(d) = s["goland"]["dataSharing"].as_str() {
+                    p.sharing = d.into();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Changes the Code settings, then does what follows.
+    fn change_settings(
+        &mut self,
+        change: impl FnOnce(&mut serde_json::Map<String, Value>) + 'static,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(code) = self.workspace.read(cx).code(&self.key.0) else {
+            self.error = Some("The project is not connected.".into());
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let saved = match code.call("settings.get", json!({})).await {
+                Ok(Value::Object(mut s)) => {
+                    change(&mut s);
+                    code.call("settings.set", json!({ "settings": s })).await
+                }
+                Ok(_) => Err("The settings are not an object.".into()),
+                Err(e) => Err(e),
+            };
+            let _ = this.update(cx, |p, cx| match saved {
+                Ok(_) => then(p, cx),
+                Err(e) => {
+                    p.error = Some(e);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Has Go's server be gopls or Go by GoLand, started again with it.
+    fn choose_go(&mut self, server: &'static str, cx: &mut Context<Self>) {
+        if self.go_server.as_deref() == Some(server) {
+            return;
+        }
+        self.change_settings(
+            move |s| {
+                if server == "goland" {
+                    s.insert("goServer".into(), json!("goland"));
+                } else {
+                    s.remove("goServer");
+                }
+            },
+            move |p, cx| {
+                p.go_server = Some(server.into());
+                let key = p.key.clone();
+                p.languages.update(cx, |l, cx| {
+                    l.restart(&key, cx);
+                    l.retry(&key, cx);
+                });
+                cx.notify();
+            },
+            cx,
+        );
+    }
+
+    /// Accepts Go by GoLand's terms, as the hash of them its server is told,
+    /// with the region and statistics chosen, and starts it.
+    fn accept_goland(&mut self, hash: String, cx: &mut Context<Self>) {
+        let (Some(region), sharing) = (self.region.clone(), self.sharing.clone()) else {
+            return;
+        };
+        self.change_settings(
+            move |s| {
+                s.insert("goServer".into(), json!("goland"));
+                let mut g = s.get("goland").cloned().unwrap_or_else(|| json!({}));
+                if !g.is_object() {
+                    g = json!({});
+                }
+                g["eula"] = json!(hash);
+                g["region"] = json!(region);
+                g["dataSharing"] = json!(sharing);
+                s.insert("goland".into(), g);
+            },
+            |p, cx| {
+                let key = p.key.clone();
+                p.languages.update(cx, |l, cx| l.retry(&key, cx));
+                let _ = p.chip.update(cx, |c, cx| c.set_open(false, cx));
+            },
+            cx,
+        );
+    }
+
+    /// Has the service look for Go by GoLand's latest build again.
+    fn check_goland(&mut self, cx: &mut Context<Self>) {
+        let Some(code) = self.workspace.read(cx).code(&self.key.0) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let checked = code.call("goland.check", json!({})).await;
+            let _ = this.update(cx, |p, cx| {
+                if let Err(e) = checked {
+                    p.error = Some(e);
+                }
+                let key = p.key.clone();
+                p.languages.update(cx, |l, cx| l.retry(&key, cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Go's server: gopls or Go by GoLand, as the settings choose.
+    fn go_choice(&self, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let chosen = self.go_server.clone().unwrap_or_default();
+        let pick = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            let b = Button::new(id).small().label(label);
+            let b = if chosen == id {
+                b.primary()
+            } else {
+                b.outline()
+            };
+            b.on_click(cx.listener(move |v, _, _, cx| v.choose_go(id, cx)))
+        };
+        h_flex()
+            .gap(px(6.))
+            .child(div().text_color(p.muted).child("Server"))
+            .child(pick("gopls", "gopls", cx))
+            .child(pick("goland", "Go by GoLand", cx))
+            .when(chosen == "goland", |d| {
+                d.child(
+                    div()
+                        .text_color(p.muted)
+                        .text_size(px(11.))
+                        .child("JetBrains' preview, downloaded into the environment"),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Go by GoLand before it can start: its latest build looked up or
+    /// downloading, its terms to accept with the region and statistics
+    /// JetBrains asks for, or why it cannot be had.
+    fn goland(&self, status: &Value, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mb = |k: &str| status[k].as_u64().unwrap_or(0) >> 20;
+        let text = |k: &str| status[k].as_str().unwrap_or_default().to_string();
+        match status["state"].as_str().unwrap_or_default() {
+            "checking" => div()
+                .text_color(p.muted)
+                .child("Looking up Go by GoLand's latest build…")
+                .into_any_element(),
+            "downloading" => {
+                let (got, total) = (
+                    status["got"].as_u64().unwrap_or(0),
+                    status["total"].as_u64().unwrap_or(0),
+                );
+                let done = if total > 0 {
+                    got as f32 / total as f32
+                } else {
+                    0.
+                };
+                v_flex()
+                    .gap(px(6.))
+                    .child(div().child(if total > 0 {
+                        format!(
+                            "Downloading Go by GoLand… {} of {} MB",
+                            mb("got"),
+                            mb("total")
+                        )
+                    } else {
+                        format!("Downloading Go by GoLand… {} MB", mb("got"))
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded(px(2.))
+                            .bg(p.surface_2)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded(px(2.))
+                                    .bg(p.accent)
+                                    .w(gpui::relative(done)),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            "terms" => {
+                let hash = text("hash");
+                let region = self.region.clone();
+                let regions = REGIONS.iter().map(|&(id, label)| {
+                    let b = Button::new(SharedString::from(format!("goland-region-{id}")))
+                        .xsmall()
+                        .label(label);
+                    let b = if region.as_deref() == Some(id) {
+                        b.primary()
+                    } else {
+                        b.outline()
+                    };
+                    b.on_click(cx.listener(move |v, _, _, cx| {
+                        v.region = Some(id.into());
+                        cx.notify();
+                    }))
+                });
+                let sharing = SHARING.iter().map(|&(id, label)| {
+                    let b = Button::new(SharedString::from(format!("goland-sharing-{id}")))
+                        .xsmall()
+                        .label(label);
+                    let b = if self.sharing == id {
+                        b.primary()
+                    } else {
+                        b.outline()
+                    };
+                    b.on_click(cx.listener(move |v, _, _, cx| {
+                        v.sharing = id.into();
+                        cx.notify();
+                    }))
+                });
+                let terms = text("terms");
+                v_flex()
+                    .gap(px(8.))
+                    .child(div().child(format!(
+                        "Go by GoLand {} is downloaded. To start it, accept JetBrains' terms for it, and choose your region and what it sends to JetBrains.",
+                        text("version")
+                    )))
+                    .child(
+                        div()
+                            .id("goland-terms")
+                            .max_h(px(180.))
+                            .overflow_y_scroll()
+                            .p(px(6.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.surface_2)
+                            .text_size(px(11.))
+                            .children(terms.lines().map(|l| div().min_h(px(12.)).child(l.to_string()))),
+                    )
+                    .child(div().text_color(p.muted).child("Region"))
+                    .child(h_flex().flex_wrap().gap(px(4.)).children(regions))
+                    .child(div().text_color(p.muted).child("Usage statistics"))
+                    .child(h_flex().flex_wrap().gap(px(4.)).children(sharing))
+                    .child(h_flex().child(if region.is_some() {
+                        Button::new("goland-accept")
+                            .primary()
+                            .small()
+                            .label("Accept and Start")
+                            .on_click(cx.listener(move |v, _, _, cx| v.accept_goland(hash.clone(), cx)))
+                    } else {
+                        Button::new("goland-accept")
+                            .small()
+                            .label("Accept and Start")
+                            .disabled(true)
+                            .tooltip("Choose your region first")
+                    }))
+                    .into_any_element()
+            }
+            state => v_flex()
+                .gap(px(8.))
+                .child(div().child(if state == "unavailable" {
+                    format!("Go by GoLand is unavailable here: {}", text("message"))
+                } else {
+                    format!("Go by GoLand could not be downloaded: {}", text("message"))
+                }))
+                .child(
+                    h_flex().child(
+                        Button::new("goland-again")
+                            .primary()
+                            .small()
+                            .label("Try Again")
+                            .on_click(cx.listener(|v, _, _, cx| v.check_goland(cx))),
+                    ),
+                )
+                .into_any_element(),
         }
     }
 
@@ -417,6 +756,9 @@ impl LspPanel {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let info = self.info.clone().unwrap_or_default();
+        if info["goland"].is_object() {
+            return self.goland(&info["goland"], p, cx);
+        }
         // The service's own words first: the state's add how to install,
         // which the rows below show.
         let why = info["missing"]
@@ -676,6 +1018,9 @@ impl Render for LspPanel {
             .child(head)
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().text_color(p.bad).child(e))
+            })
+            .when(self.key.1 == "go" && self.go_server.is_some(), |d| {
+                d.child(self.go_choice(&p, cx))
             })
             .child(body)
     }

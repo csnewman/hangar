@@ -5,13 +5,17 @@
 //! editors show in it, keeps the diagnostics it publishes for every file,
 //! and asks it things for the editors.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 
 use gpui::{Context, Entity, EventEmitter};
 use serde_json::{Value, json};
 
 use crate::code::Code;
 use crate::workspace::{self, Workspace};
+
+/// How soon a server on its way is tried again.
+const COMING_EVERY: Duration = Duration::from_secs(3);
 
 /// The LSP language ID for a file, from its name, or None for one no
 /// server is known for (the web UI's lsp.ts).
@@ -152,6 +156,9 @@ pub struct Languages {
     /// The servers refused for a folder not trusted to run its code, and
     /// that folder.
     untrusted: HashMap<Key, String>,
+    /// Servers on their way: Go by GoLand looked up or downloading, which
+    /// are tried again every few seconds until they start or cannot.
+    coming: HashSet<Key>,
     _sub: gpui::Subscription,
 }
 
@@ -196,6 +203,7 @@ impl Languages {
             signatures: HashMap::new(),
             names: HashMap::new(),
             untrusted: HashMap::new(),
+            coming: HashSet::new(),
             _sub: sub,
         }
     }
@@ -378,6 +386,26 @@ impl Languages {
             }
             Ok(_) => None,
         };
+        let coming = result
+            .as_ref()
+            .ok()
+            .and_then(|v| v["goland"]["state"].as_str())
+            .is_some_and(|s| matches!(s, "checking" | "downloading"));
+        if coming {
+            self.coming.insert(key.clone());
+            let again = key.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(COMING_EVERY).await;
+                let _ = this.update(cx, |l, cx| {
+                    if l.coming.contains(&again) {
+                        l.retry(&again, cx);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.coming.remove(&key);
+        }
         if let Some(why) = why {
             self.servers.insert(key, Server::Unavailable(why));
             cx.emit(Event::Servers);
@@ -615,6 +643,12 @@ impl Languages {
             }
         })
         .detach();
+    }
+
+    /// Whether a server there is none of is on its way: Go by GoLand looked
+    /// up or downloading.
+    pub fn coming(&self, key: &(String, String)) -> bool {
+        self.coming.contains(key)
     }
 
     /// Tries a server there is none of again: one installed, named in the
