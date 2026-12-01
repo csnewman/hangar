@@ -56,6 +56,9 @@ pub struct ThisHangarView {
     trust_work: Option<Task<()>>,
     /// Which action the steps are of, so each section shows its own.
     steps_of: Doing,
+    /// Whether reconnecting began with the Hangar refusing the app, so
+    /// its steps show in the banner that offered it.
+    reconnect_refused: bool,
     /// The host name and certificate being given, while asked for.
     web_form: Entity<WebForm>,
     editing_web: bool,
@@ -100,6 +103,7 @@ impl ThisHangarView {
             trusting: false,
             trust_work: None,
             steps_of: Doing::Nothing,
+            reconnect_refused: false,
             web_form,
             editing_web: false,
             _subs: subs,
@@ -204,6 +208,7 @@ impl ThisHangarView {
             return;
         };
         let web = self.places.read(cx).web(&self.place);
+        self.reconnect_refused = self.refused(cx);
         self.doing = Doing::Reconnecting;
         self.steps_of = Doing::Reconnecting;
         self.error = None;
@@ -680,6 +685,7 @@ impl Render for ThisHangarView {
             &fingerprint[fingerprint.len().saturating_sub(2)..]
         );
         let reconnecting = self.doing == Doing::Reconnecting;
+        let banner = refused || (reconnecting && self.reconnect_refused);
         let steps = |done: &[String], now: &Option<String>, p: &Palette| {
             v_flex()
                 .mt(px(6.))
@@ -743,7 +749,7 @@ impl Render for ThisHangarView {
         };
         v_flex()
             .gap(px(6.))
-            .when(refused || reconnecting, |d| {
+            .when(banner, |d| {
                 d.child(
                     h_flex()
                         .max_w(px(560.))
@@ -838,6 +844,44 @@ impl Render for ThisHangarView {
                             .on_click(cx.listener(|this, _, _, cx| this.upgrade(cx))),
                     }),
             )
+            .when(!banner, |d| {
+                d.child(section("Connection", &p)).child(
+                    h_flex()
+                        .gap(px(10.))
+                        .p(px(8.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                                    if reconnecting {
+                                        "Reconnecting…"
+                                    } else {
+                                        "Reconnect"
+                                    },
+                                ))
+                                .child(div().text_size(px(11.)).text_color(p.muted).child(
+                                    "Rewrites the Hangar's settings through Proxmox and creates a new access token and certificate for this Mac. Use it when the Hangar fails to start or does not respond. Environments and data are kept. The previous access token stops working.",
+                                ))
+                                .when(
+                                    self.steps_of == Doing::Reconnecting
+                                        && (!done.is_empty() || now.is_some()),
+                                    |d| d.child(steps(&done, &now, &p)),
+                                ),
+                        )
+                        .child(match self.doing {
+                            Doing::Upgrading
+                            | Doing::Removing
+                            | Doing::Reconnecting
+                            | Doing::SettingWeb => disabled("hangar-reconnect", "Reconnect", &p),
+                            _ => button("hangar-reconnect", "Reconnect", &p)
+                                .on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))),
+                        }),
+                )
+            })
             .child(section("Remove", &p))
             .child(match self.doing {
                 Doing::AskingRemove => h_flex()

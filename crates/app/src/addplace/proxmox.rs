@@ -644,6 +644,11 @@ impl AddPlaceView {
         if self.pve.found.is_empty() {
             return div().into_any_element();
         }
+        let any_added = self
+            .pve
+            .found
+            .iter()
+            .any(|f| self.pve_added_as(f, cx).is_some());
         let rows = self.pve.found.iter().enumerate().map(|(i, f)| {
             let detail = format!(
                 "VM {} · node {} · {}",
@@ -699,6 +704,11 @@ impl AddPlaceView {
             .child(div().text_size(px(11.5)).text_color(p.muted).child(
                 "Reconnect creates a new access token and certificate for this Mac. Environments and data are kept. The previous access token stops working.",
             ))
+            .when(any_added, |d| {
+                d.child(div().text_size(px(11.5)).text_color(p.muted).child(
+                    "A Hangar already added is reconnected from Settings › its place › This Hangar.",
+                ))
+            })
             .into_any_element()
     }
 
