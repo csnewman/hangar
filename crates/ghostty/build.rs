@@ -130,6 +130,20 @@ fn build(source: &Path, install: &Path, (app, lib): &(String, String)) {
     if std::env::var("HOST").unwrap() != target() {
         zig.arg(format!("-Dtarget={}", zig_target(&target())));
     }
+    // Zig's build runner sometimes dies of a signal part way (on GitHub's
+    // macOS runners, a segfault at 0xaaaaaaaaaaaaaaaa: memory it left
+    // undefined) in a build that succeeds when run again. Its cache keeps
+    // what was built, so another run costs little.
+    for _ in 0..2 {
+        let status = zig
+            .status()
+            .unwrap_or_else(|e| panic!("running {:?}: {e}", zig.get_program()));
+        if status.success() {
+            return;
+        }
+        assert!(status.code().is_none(), "{zig:?} failed: {status}");
+        println!("cargo:warning=zig died ({status}), running it again");
+    }
     run(&mut zig);
 }
 
