@@ -947,6 +947,9 @@ impl Proxmox {
             ("memory", memory.as_str()),
             ("agent", "1"),
             ("serial0", "socket"),
+            // Its display is its serial console, where its kernel, agent,
+            // worker and server write: Proxmox's Console shows that.
+            ("vga", "serial0"),
             ("scsihw", "virtio-scsi-pci"),
             ("scsi1", cdrom.as_str()),
             ("virtio0", data.as_str()),
@@ -1357,6 +1360,11 @@ impl Proxmox {
                 &self.vm(&at.node, at.vmid, "config"),
                 &[("scsi1", cdrom.as_str())],
             )
+            .await?;
+        // Its display is its serial console, as `make_vm` gives it, which
+        // Proxmox applies at the reboot below.
+        self.client
+            .put(&self.vm(&at.node, at.vmid, "config"), &[("vga", "serial0")])
             .await?;
         // Asked at its address, which a host name's DNS need not answer
         // with from here.
