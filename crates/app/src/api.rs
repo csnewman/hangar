@@ -276,6 +276,15 @@ impl Client {
         self.call(|c| c.set_link_settings(&body)).map(|_| ())
     }
 
+    /// Has this place leave these out of what it shares with the user's
+    /// linked places (`linked::SHARES`' names); none is everything.
+    pub fn set_link_sharing(&self, unshared: &[String]) -> Result<(), Error> {
+        let body = types::LinkSharing {
+            unshared: unshared.iter().filter_map(|s| s.parse().ok()).collect(),
+        };
+        self.call(|c| c.set_link_sharing(&body)).map(|_| ())
+    }
+
     /// The packs the user may use.
     pub fn packs(&self) -> Result<Vec<types::Pack>, Error> {
         let first = self.call(|c| c.list_packs())?;

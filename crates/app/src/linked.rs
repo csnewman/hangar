@@ -347,7 +347,7 @@ impl Render for LinkedView {
                     .text_size(px(11.5))
                     .text_color(p.muted)
                     .child(
-                        "Linked places share your packs and their files, personal templates, SSH keys, sign-in keys and account settings. Each place works on its own and catches up whenever it can reach another linked place.",
+                        "Linked places share your packs and their files, profile paths, personal templates, images, SSH and sign-in keys and account settings, each as set under Shared. Each place works on its own and catches up whenever it can reach another linked place.",
                     ),
             )
             .child(if self.loaded {
@@ -372,6 +372,7 @@ impl Render for LinkedView {
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().max_w(px(620.)).text_color(p.bad).child(e))
             })
+            .when(self.loaded, |d| d.child(self.shared(&p, cx)))
             .when(self.loaded, |d| d.child(self.sending(&p, cx)))
     }
 }
@@ -449,6 +450,151 @@ impl LinkedView {
             );
         }
         d
+    }
+}
+
+/// What linked places share, chosen place by place: each as the API
+/// names it, and as the page shows it.
+const SHARES: [(&str, &str); 6] = [
+    ("files", "Packs and their files"),
+    ("profile", "Profile paths"),
+    ("templates", "Personal templates"),
+    ("images", "Images"),
+    ("keys", "SSH and sign-in keys"),
+    ("settings", "Account settings"),
+];
+
+impl LinkedView {
+    /// What each place leaves out, as it said when last read.
+    fn unshared(&self, place: &str) -> Vec<String> {
+        self.known
+            .iter()
+            .find(|k| k.id == place)
+            .and_then(|k| k.links.as_ref().ok())
+            .map(|l| l.unshared.iter().map(|u| u.to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Has a place share what a choice names, or leave it out.
+    fn set_shared(&mut self, place: &str, share: &'static str, on: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.places.read(cx).client(place) else {
+            return;
+        };
+        let mut unshared = self.unshared(place);
+        unshared.retain(|u| u != share);
+        if !on {
+            unshared.push(share.to_string());
+        }
+        // Shown as chosen at once; the place's own word follows.
+        if let Some(Ok(l)) = self
+            .known
+            .iter_mut()
+            .find(|k| k.id == place)
+            .map(|k| k.links.as_mut())
+        {
+            l.unshared = unshared.iter().filter_map(|s| s.parse().ok()).collect();
+        }
+        let name = self
+            .known
+            .iter()
+            .find(|k| k.id == place)
+            .map(|k| k.name.clone())
+            .unwrap_or_default();
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let task = cx.background_spawn(async move { client.set_link_sharing(&unshared) });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |v, cx| {
+                v.busy = false;
+                v.error = r.err().map(|e| format!("{name}: {e}"));
+                v.load(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// What each place shares with the others: a row for each choice, a
+    /// column for each place that allows links.
+    fn shared(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_component::Disableable as _;
+        use gpui_component::checkbox::Checkbox;
+        let places: Vec<(String, String, Vec<String>)> = self
+            .known
+            .iter()
+            .filter(|k| k.links.as_ref().is_ok_and(|l| l.allowed))
+            .map(|k| (k.id.clone(), k.name.clone(), self.unshared(&k.id)))
+            .collect();
+        let col = |p: &Palette| {
+            h_flex()
+                .w(px(110.))
+                .flex_none()
+                .justify_center()
+                .min_w_0()
+                .text_color(p.muted)
+        };
+        let mut table =
+            v_flex()
+                .max_w(px(640.))
+                .border_1()
+                .border_color(p.border)
+                .rounded(px(6.))
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .px(px(10.))
+                        .py(px(5.))
+                        .bg(p.surface_2)
+                        .text_size(px(10.5))
+                        .text_color(p.muted)
+                        .child(div().flex_1().child("WHAT"))
+                        .children(places.iter().map(|(_, name, _)| {
+                            col(p).child(div().truncate().child(name.clone()))
+                        })),
+                );
+        for (share, label) in SHARES {
+            let mut row = h_flex()
+                .px(px(10.))
+                .py(px(5.))
+                .border_t_1()
+                .border_color(p.border)
+                .child(div().flex_1().min_w_0().child(label));
+            for (id, _, unshared) in &places {
+                let on = !unshared.iter().any(|u| u == share);
+                let place = id.clone();
+                row = row.child(
+                    col(p).child(
+                        Checkbox::new(SharedString::from(format!("linked-share-{share}-{id}")))
+                            .checked(on)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |v, b: &bool, _, cx| {
+                                v.set_shared(&place, share, *b, cx)
+                            })),
+                    ),
+                );
+            }
+            table = table.child(row);
+        }
+        v_flex()
+            .gap(px(4.))
+            .child(
+                div()
+                    .mt(px(8.))
+                    .text_size(px(10.5))
+                    .text_color(p.muted)
+                    .child("SHARED"),
+            )
+            .child(table)
+            .child(
+                div()
+                    .max_w(px(620.))
+                    .text_size(px(11.))
+                    .text_color(p.muted)
+                    .child(
+                        "What a place leaves out neither goes from it nor reaches it. Profile paths are shared between places where you are an administrator; images, between places that run a registry.",
+                    ),
+            )
     }
 }
 
