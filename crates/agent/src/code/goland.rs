@@ -13,12 +13,15 @@
 //! asked whether its products may be used from where the environment is,
 //! as its extension asks.
 //!
-//! The server starts as its extension starts it (JetBrains' launcher code
-//! is Apache 2.0): `bin/intellij-server --stdio --eula HASH`, HASH the first
-//! 16 hex digits of the SHA-256 of the terms the person accepted, which
-//! ship with each build (`EULA.txt`), with their region and what they share
-//! with JetBrains in its environment, and the workspace it serves in
-//! `initializationOptions`. Until a build is in place and its terms are
+//! The server starts as its extension starts it for a folder (JetBrains'
+//! launcher code is Apache 2.0): through the router beside it, `bin/lsp-router
+//! --server-launcher bin/intellij-server -- --eula HASH`, which runs it as a
+//! daemon for the folder, its indexes kept under the cache folder
+//! (`~/.cache/JetBrains/IntelliJServer`) from one start to the next, and
+//! ends it once idle. HASH is the first 16 hex digits of the SHA-256 of the
+//! terms the person accepted, which ship with each build (`EULA.txt`); their
+//! region and what they share with JetBrains go in its environment, and the
+//! workspace it serves in `initializationOptions`. Until a build is in place and its terms are
 //! accepted, Go's server is missing, and says which.
 
 use std::fs;
@@ -51,6 +54,7 @@ const MAX_ARCHIVE: u64 = 4 << 30;
 /// The extension's name, which names the workspace to its server.
 const PRODUCT: &str = "goland-server";
 const LAUNCHER: &str = "intellij-server";
+const ROUTER: &str = "lsp-router";
 
 /// The regions JetBrains' terms are offered for, and what may be shared
 /// with it beside sharing nothing.
@@ -290,13 +294,26 @@ impl GoLand {
         let root = root.display().to_string();
         let workspace = format!("{}#{PRODUCT}", root.trim_end_matches('/'));
         let path = launcher(&c.dir);
-        let spec = Spec::at(
-            &path,
-            vec!["--stdio".into(), "--eula".into(), hash],
-            env,
-            json!({ "workspaceId": workspace }),
-        );
-        Some(Ok((spec, path)))
+        let router = c.dir.join("bin").join(ROUTER);
+        // A build without its router runs the server on its own, its
+        // indexes in a folder of its own for each start.
+        let (command, args) = if router.is_file() {
+            let launcher = path.display().to_string();
+            (
+                router,
+                vec![
+                    "--server-launcher".into(),
+                    launcher,
+                    "--".into(),
+                    "--eula".into(),
+                    hash,
+                ],
+            )
+        } else {
+            (path, vec!["--stdio".into(), "--eula".into(), hash])
+        };
+        let spec = Spec::at(&command, args, env, json!({ "workspaceId": workspace }));
+        Some(Ok((spec, command)))
     }
 
     /// Looks for a newer build in the background, unless a look is under
@@ -431,7 +448,7 @@ impl GoLand {
         let incoming = self.root.join(".incoming");
         let _ = fs::remove_dir_all(&incoming);
         fs::create_dir_all(&incoming)?;
-        let archive = incoming.join("server.tar.gz");
+        let archive = incoming.join("server.archive");
         let resp = agent
             .get(url)
             .call()
@@ -481,9 +498,25 @@ impl GoLand {
         }
         let unpacked = incoming.join("unpacked");
         fs::create_dir_all(&unpacked)?;
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(&archive)?));
-        tar.set_preserve_permissions(false);
-        tar.unpack(&unpacked)?;
+        // Linux's builds are gzipped tar archives, macOS's zip archives,
+        // whatever their names say.
+        let mut magic = [0u8; 4];
+        fs::File::open(&archive)?.read_exact(&mut magic)?;
+        match magic {
+            [0x1f, 0x8b, ..] => {
+                let mut tar =
+                    tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(&archive)?));
+                tar.set_preserve_permissions(false);
+                tar.unpack(&unpacked)
+                    .map_err(|e| Ended::Failed(format!("unpacking the server's archive: {e}")))?;
+            }
+            [b'P', b'K', 3, 4] => unzip(&archive, &unpacked)?,
+            _ => {
+                return Err(Ended::Failed(
+                    "the server's archive is neither a gzipped tar nor a zip archive".into(),
+                ));
+            }
+        }
         // The archive holds the server's folder, or what is in it.
         let top = if launcher(&unpacked).is_file() {
             unpacked.clone()
@@ -502,6 +535,162 @@ impl GoLand {
         let _ = fs::remove_dir_all(&incoming);
         Ok(())
     }
+}
+
+/// Unpacks a zip archive into dest: its folders, its files (stored or
+/// deflated, with their Unix modes where it has them) and its symbolic
+/// links, none of which may reach outside dest.
+fn unzip(archive: &Path, dest: &Path) -> Result<(), Ended> {
+    use std::io::{Seek, SeekFrom};
+    let bad = |what: &str| Ended::Failed(format!("the server's archive: {what}"));
+    let mut f = fs::File::open(archive)?;
+    let len = f.metadata()?.len();
+    let tail_len = len.min(22 + 0xffff);
+    f.seek(SeekFrom::Start(len - tail_len))?;
+    let mut tail = vec![0u8; tail_len as usize];
+    f.read_exact(&mut tail)?;
+    let end = (0..=tail.len().saturating_sub(22))
+        .rev()
+        .find(|&o| le(&tail, o, 4) == Some(0x0605_4b50))
+        .ok_or_else(|| bad("it has no directory"))?;
+    let field = |o: usize, n: usize| le(&tail, end + o, n).ok_or_else(|| bad("its directory"));
+    let (mut count, mut size, mut at) = (field(10, 2)?, field(12, 4)?, field(16, 4)?);
+    if count == 0xffff || size == 0xffff_ffff || at == 0xffff_ffff {
+        // Zip64: its end of the directory is where the locator before says.
+        let locator = end
+            .checked_sub(20)
+            .filter(|&o| le(&tail, o, 4) == Some(0x0706_4b50))
+            .ok_or_else(|| bad("its zip64 directory"))?;
+        let z = le(&tail, locator + 8, 8).ok_or_else(|| bad("its zip64 directory"))?;
+        let mut rec = [0u8; 56];
+        f.seek(SeekFrom::Start(z))?;
+        f.read_exact(&mut rec)?;
+        if le(&rec, 0, 4) != Some(0x0606_4b50) {
+            return Err(bad("its zip64 directory"));
+        }
+        let get = |o: usize| le(&rec, o, 8).ok_or_else(|| bad("its zip64 directory"));
+        (count, size, at) = (get(32)?, get(40)?, get(48)?);
+    }
+    if size > 64 << 20 {
+        return Err(bad("its directory is too large"));
+    }
+    let mut dir = vec![0u8; size as usize];
+    f.seek(SeekFrom::Start(at))?;
+    f.read_exact(&mut dir)?;
+    let mut o = 0usize;
+    for _ in 0..count {
+        let get = |at: usize, n: usize| le(&dir, o + at, n).ok_or_else(|| bad("its directory"));
+        if get(0, 4)? != 0x0201_4b50 {
+            return Err(bad("its directory"));
+        }
+        let (method, made_by) = (get(10, 2)?, get(4, 2)? >> 8);
+        let (mut csize, mut usize_, mut local) = (get(20, 4)?, get(24, 4)?, get(42, 4)?);
+        let (name_len, extra_len, comment_len) = (
+            get(28, 2)? as usize,
+            get(30, 2)? as usize,
+            get(32, 2)? as usize,
+        );
+        let mode = if made_by == 3 {
+            (get(38, 4)? >> 16) as u32
+        } else {
+            0
+        };
+        let name = dir
+            .get(o + 46..o + 46 + name_len)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .ok_or_else(|| bad("a name"))?
+            .to_string();
+        // Zip64's sizes and offset, for those too large for their fields.
+        let extra = dir
+            .get(o + 46 + name_len..o + 46 + name_len + extra_len)
+            .unwrap_or(&[]);
+        let mut e = 0;
+        while e + 4 <= extra.len() {
+            let (id, n) = (
+                le(extra, e, 2).unwrap_or(0),
+                le(extra, e + 2, 2).unwrap_or(0) as usize,
+            );
+            if id == 1 {
+                let mut x = e + 4;
+                for v in [&mut usize_, &mut csize, &mut local] {
+                    if *v == 0xffff_ffff {
+                        *v = le(extra, x, 8).ok_or_else(|| bad("a zip64 field"))?;
+                        x += 8;
+                    }
+                }
+            }
+            e += 4 + n;
+        }
+        o += 46 + name_len + extra_len + comment_len;
+        let rel = Path::new(name.trim_end_matches('/'));
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(bad(&format!("{name:?} is outside it")));
+        }
+        let path = dest.join(rel);
+        if name.ends_with('/') || mode & 0o170000 == 0o040000 {
+            fs::create_dir_all(&path)?;
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut head = [0u8; 30];
+        f.seek(SeekFrom::Start(local))?;
+        f.read_exact(&mut head)?;
+        if le(&head, 0, 4) != Some(0x0403_4b50) {
+            return Err(bad(&name));
+        }
+        let skip = 30 + le(&head, 26, 2).unwrap_or(0) + le(&head, 28, 2).unwrap_or(0);
+        f.seek(SeekFrom::Start(local + skip))?;
+        let data = (&mut f).take(csize);
+        let mut content: Box<dyn Read + '_> = match method {
+            0 => Box::new(data),
+            8 => Box::new(flate2::read::DeflateDecoder::new(data)),
+            m => return Err(bad(&format!("{name} is compressed by method {m}"))),
+        };
+        if mode & 0o170000 == 0o120000 {
+            let mut target = String::new();
+            content.take(4096).read_to_string(&mut target)?;
+            // A link may reach no further up than the archive's top.
+            let mut depth = rel.components().count() as i64 - 1;
+            for c in Path::new(&target).components() {
+                depth += match c {
+                    std::path::Component::Normal(_) => 1,
+                    std::path::Component::CurDir => 0,
+                    std::path::Component::ParentDir => -1,
+                    _ => -1_000,
+                };
+                if depth < 0 {
+                    return Err(bad(&format!("{name} links outside it")));
+                }
+            }
+            let _ = fs::remove_file(&path);
+            std::os::unix::fs::symlink(&target, &path)?;
+            continue;
+        }
+        let mut out = fs::File::create(&path)?;
+        let wrote = io::copy(&mut content, &mut out)?;
+        if wrote != usize_ {
+            return Err(bad(&format!("{name} is not as long as it says")));
+        }
+        let perm = if mode & 0o777 != 0 {
+            mode & 0o777
+        } else {
+            0o644
+        };
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(perm))?;
+    }
+    Ok(())
+}
+
+/// A little-endian number of n bytes at o.
+fn le(b: &[u8], o: usize, n: usize) -> Option<u64> {
+    let s = b.get(o..o + n)?;
+    Some(s.iter().rev().fold(0u64, |v, &x| (v << 8) | u64::from(x)))
 }
 
 fn launcher(dir: &Path) -> PathBuf {

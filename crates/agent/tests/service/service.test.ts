@@ -1591,6 +1591,14 @@ test('Go by GoLand: fetched, its terms accepted, started as its extension starts
 		const launcher = join(top, 'bin', 'intellij-server')
 		writeFileSync(launcher, `#!/bin/sh\nFAKE_BUILD=${server} exec "${process.execPath}" "${join(import.meta.dirname, 'fake-goland.mjs')}" "$@"\n`)
 		chmodSync(launcher, 0o755)
+		// The router beside it starts the launcher it is given with what
+		// follows --.
+		const router = join(top, 'bin', 'lsp-router')
+		writeFileSync(
+			router,
+			'#!/bin/sh\nwhile [ "$1" != "--" ]; do\n  if [ "$1" = "--server-launcher" ]; then launcher="$2"; shift; fi\n  shift\ndone\nshift\nFAKE_ROUTED="$launcher" exec "$launcher" "$@"\n',
+		)
+		chmodSync(router, 0o755)
 		execFileSync('tar', ['czf', join(stage, 'server.tar.gz'), '-C', stage, `goland-server-${server}`])
 		archives.set(server, readFileSync(join(stage, 'server.tar.gz')))
 	}
@@ -1673,7 +1681,8 @@ test('Go by GoLand: fetched, its terms accepted, started as its extension starts
 		assert.match(waiting.missing, /accept JetBrains' terms/)
 		assert.equal(waiting.goland.state, 'terms')
 
-		// Accepted, it starts as its extension starts it.
+		// Accepted, it starts as its extension starts it for a folder:
+		// through its router.
 		const goland = { eula: hash, region: 'europe', dataSharing: 'anonymous', jvmArgs: ['-Xmx3g'] }
 		await a.call('settings.set', { settings: { goServer: 'goland', goland } })
 		assert.equal((await status()).state, 'ready')
@@ -1682,7 +1691,8 @@ test('Go by GoLand: fetched, its terms accepted, started as its extension starts
 		const one = await initialize(first.server, 1)
 		assert.equal(one.serverInfo.version, '1')
 		assert.deepEqual(one.started, {
-			args: ['--stdio', '--eula', hash],
+			args: ['--eula', hash],
+			routed: join(builds, '1', 'bin', 'intellij-server'),
 			region: 'europe',
 			sharing: 'anonymous',
 			jvm: '-Xmx3g',

@@ -1,6 +1,7 @@
 // Go by GoLand's server for the tests: answers initialize with how it was
-// started (its arguments, the environment its launcher reads, the
-// initializationOptions, and which build it is), and shutdown.
+// started (its arguments, the launcher the router was given, the
+// environment its launcher reads, the initializationOptions, and which
+// build it is), and shutdown.
 let buf = Buffer.alloc(0)
 const send = (m) => {
 	const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...m }))
@@ -24,6 +25,7 @@ process.stdin.on('data', (c) => {
 					serverInfo: { name: 'goland', version: process.env.FAKE_BUILD },
 					started: {
 						args: process.argv.slice(2),
+						routed: process.env.FAKE_ROUTED ?? null,
 						region: process.env.INTELLIJ_REGION ?? null,
 						sharing: process.env.INTELLIJ_DATA_SHARING ?? null,
 						jvm: process.env.IJ_JAVA_OPTIONS ?? null,
