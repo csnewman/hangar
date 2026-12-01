@@ -12,6 +12,7 @@ mod fileops;
 mod files;
 mod frame;
 mod git;
+mod goland;
 mod hub;
 mod lsp;
 mod paths;
@@ -34,6 +35,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use docker::Docker;
 use docs::Documents;
 use files::Files;
+use goland::GoLand;
 use hub::Hub;
 use preview::Preview;
 use repos::Repos;
@@ -69,9 +71,27 @@ pub struct Services {
     pub docker: Arc<Docker>,
     /// Which folders' code may run: where language servers start.
     pub trust: Trust,
+    /// Go by GoLand's builds, kept up to date while the settings choose it.
+    pub goland: Arc<GoLand>,
 }
 
 impl Services {
+    /// The server to start for a language in a folder: Go by GoLand for Go
+    /// when the settings choose it, else as `lsp::find` finds one.
+    pub fn find_server(
+        &self,
+        root: &Path,
+        language: &str,
+        settings: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(lsp::Spec, PathBuf), serde_json::Value> {
+        if language == "go"
+            && let Some(found) = self.goland.find(root, settings)
+        {
+            return found;
+        }
+        lsp::find(language, settings)
+    }
+
     pub fn folder(&self, dir: &Path) -> Arc<Folder> {
         self.folders
             .lock()
@@ -103,9 +123,11 @@ pub async fn serve(socket: PathBuf, root: PathBuf, trust: Option<PathBuf>) -> st
         preview: Preview::new(),
         docker: Docker::new(),
         trust: Trust::new(trust, &home),
+        goland: GoLand::new(&home),
         home,
         root,
     });
+    tokio::spawn(keep_goland(s.clone()));
 
     if socket.exists() {
         std::fs::remove_file(&socket)?;
@@ -141,4 +163,46 @@ pub async fn serve(socket: PathBuf, root: PathBuf, trust: Option<PathBuf>) -> st
     }
     s.docs.save_all().await;
     Ok(())
+}
+
+/// Keeps Go by GoLand up to date while the settings choose it: a look as
+/// the service starts, as it is chosen, and every two hours; and each of
+/// its servers on an older build than the one put in place started again,
+/// every tab using it told so and starting it once more.
+async fn keep_goland(s: Arc<Services>) {
+    let mut settings = s.settings.subscribe();
+    let mut builds = s.goland.builds();
+    loop {
+        if GoLand::chosen(&s.settings.get().await) && s.goland.due() {
+            s.goland.check();
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+            r = settings.recv() => {
+                if matches!(r, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    return;
+                }
+            }
+            r = builds.changed() => {
+                if r.is_err() {
+                    return;
+                }
+                let Some(current) = s.goland.current_dir() else { continue };
+                let old: Vec<Arc<Hub>> = s
+                    .folders
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .flat_map(|f| f.hubs.lock().unwrap().values().cloned().collect::<Vec<_>>())
+                    .filter(|h| {
+                        let c = Path::new(&h.command);
+                        c.starts_with(s.goland.root()) && !c.starts_with(&current)
+                    })
+                    .collect();
+                for h in old {
+                    h.stop("Go by GoLand was updated");
+                }
+            }
+        }
+    }
 }

@@ -17,7 +17,6 @@ use super::files::{Listening, Run, writable};
 use super::frame;
 use super::git::{LogFilter, Named};
 use super::hub::{Hub, Tab};
-use super::lsp;
 use super::paths::resolve;
 use super::repos::{At, ReposListening};
 use super::search::TextQuery;
@@ -308,11 +307,15 @@ impl Connection {
             Some(h) => h,
             None => {
                 let settings = self.s.settings.get().await;
+                let found = match self.s.find_server(&f.root, language, &settings) {
+                    Ok(found) => found,
+                    Err(missing) => return Ok(missing),
+                };
                 let (folder, lang) = (Arc::downgrade(&f), language.to_owned());
                 let started = Hub::start(
                     &f.root,
                     language,
-                    &settings,
+                    found,
                     self.s.docs.clone(),
                     &f.files,
                     move |_| {
@@ -651,14 +654,19 @@ impl Connection {
                 let hub = f.hubs.lock().unwrap().get(language).cloned();
                 match hub {
                     Some(h) => with(json!({ "running": true }), h.info()),
-                    None => match lsp::find(language, &self.s.settings.get().await) {
-                        Err(missing) => with(json!({ "running": false }), missing),
-                        Ok((spec, path)) => json!({
-                            "running": false,
-                            "command": spec.command,
-                            "path": path.display().to_string(),
-                        }),
-                    },
+                    None => {
+                        match self
+                            .s
+                            .find_server(&f.root, language, &self.s.settings.get().await)
+                        {
+                            Err(missing) => with(json!({ "running": false }), missing),
+                            Ok((spec, path)) => json!({
+                                "running": false,
+                                "command": spec.command,
+                                "path": path.display().to_string(),
+                            }),
+                        }
+                    }
                 }
             }
             // Every tab using it is told it stopped, and starts it again.
@@ -754,6 +762,13 @@ impl Connection {
             ),
             "workspace.repos" => to_value(self.s.workspace.repositories(&self.s.home).await),
             "settings.get" => Value::Object(self.s.settings.get().await),
+            // Go by GoLand as the settings have it: where its download
+            // stands, and its terms while they are to be accepted.
+            "goland.status" => self.s.goland.status(&self.s.settings.get().await),
+            "goland.check" => {
+                self.s.goland.check();
+                self.s.goland.status(&self.s.settings.get().await)
+            }
             "settings.set" => {
                 self.s
                     .settings

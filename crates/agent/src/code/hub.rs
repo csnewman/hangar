@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -81,6 +81,8 @@ pub struct Hub {
     pub root: PathBuf,
     pub language: String,
     pub command: String,
+    /// What its `initialize` carries besides what the first tab sent.
+    init_options: Option<Value>,
     server: Server,
     documents: Arc<Documents>,
     inner: Mutex<Inner>,
@@ -92,17 +94,17 @@ pub struct Hub {
 }
 
 impl Hub {
-    /// Makes a hub for a folder's files of a language, or says why there is
-    /// none. `gone` is told when the hub stops.
+    /// Makes a hub for a folder's files of a language, its server the one
+    /// found for it, or says why there is none. `gone` is told when the hub
+    /// stops.
     pub fn start(
         root: &Path,
         language: &str,
-        settings: &Map<String, Value>,
+        (spec, path): (lsp::Spec, std::path::PathBuf),
         documents: Arc<Documents>,
         files: &Arc<Files>,
         gone: impl FnOnce(String) + Send + 'static,
     ) -> Result<Arc<Hub>, Value> {
-        let (spec, path) = lsp::find(language, settings)?;
         let (msgs, mut from) = mpsc::unbounded_channel::<Value>();
         let (exit, ended) = oneshot::channel::<String>();
         let server = Server::start(
@@ -121,6 +123,7 @@ impl Hub {
             root: root.to_path_buf(),
             language: language.to_owned(),
             command: spec.command.clone(),
+            init_options: spec.init.clone(),
             server,
             documents,
             inner: Mutex::new(Inner {
@@ -425,6 +428,14 @@ impl Hub {
                     .unwrap_or(&root)
                     .to_owned();
                 params["workspaceFolders"] = json!([{ "uri": lsp::file_url(&root), "name": name }]);
+                if let Some(Value::Object(own)) = &self.init_options {
+                    if !params["initializationOptions"].is_object() {
+                        params["initializationOptions"] = json!({});
+                    }
+                    for (k, v) in own {
+                        params["initializationOptions"][k] = v.clone();
+                    }
+                }
                 self.to_server(
                     i,
                     json!({ "id": "hub-initialize", "method": "initialize", "params": params }),

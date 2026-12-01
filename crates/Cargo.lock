@@ -3713,12 +3713,15 @@ dependencies = [
  "libc",
  "notify",
  "regex",
+ "ring",
  "ropey 1.6.1",
  "russh",
  "russh-sftp",
  "serde",
  "serde_json",
+ "tar",
  "tokio",
+ "ureq",
 ]
 
 [[package]]

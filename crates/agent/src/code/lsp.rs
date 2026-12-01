@@ -21,6 +21,24 @@ pub struct Spec {
     pub command: String,
     pub args: Vec<String>,
     install: Option<String>,
+    /// What its process's environment has besides the service's.
+    pub env: Vec<(String, String)>,
+    /// What its `initialize` carries in `initializationOptions` besides
+    /// what the first tab sent.
+    pub init: Option<Value>,
+}
+
+impl Spec {
+    /// A server started at a path of its own, as given.
+    pub fn at(command: &Path, args: Vec<String>, env: Vec<(String, String)>, init: Value) -> Spec {
+        Spec {
+            command: command.display().to_string(),
+            args,
+            install: None,
+            env,
+            init: Some(init),
+        }
+    }
 }
 
 struct Known {
@@ -172,6 +190,8 @@ pub fn find(language: &str, settings: &Map<String, Value>) -> Result<(Spec, Path
             command: command.to_owned(),
             args,
             install: None,
+            env: vec![],
+            init: None,
         });
     }
     for k in KNOWN.iter().filter(|k| k.languages.contains(&language)) {
@@ -179,6 +199,8 @@ pub fn find(language: &str, settings: &Map<String, Value>) -> Result<(Spec, Path
             command: k.command.to_owned(),
             args: k.args.iter().map(|a| a.to_string()).collect(),
             install: k.install.map(str::to_owned),
+            env: vec![],
+            init: None,
         });
     }
     if specs.is_empty() {
@@ -235,6 +257,7 @@ impl Server {
                 "PATH",
                 std::env::join_paths(search_path()).unwrap_or_default(),
             )
+            .envs(spec.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -4,10 +4,12 @@
 // names the binary.
 import { execFileSync, spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { connect, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { crc32, deflateRawSync } from 'node:zlib'
 import { after, before, test } from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -1516,5 +1518,204 @@ test('the workspace is a VS Code workspace file, its other settings kept', async
 		})
 	} finally {
 		a.close()
+	}
+})
+
+// A zip archive of the files given, deflated, as an editor extension's
+// package is.
+function zipOf(files: [string, string][]): Buffer {
+	const bodies: Buffer[] = []
+	const dir: Buffer[] = []
+	let at = 0
+	for (const [name, text] of files) {
+		const n = Buffer.from(name)
+		const data = Buffer.from(text)
+		const packed = deflateRawSync(data)
+		const crc = crc32(data)
+		const local = Buffer.alloc(30)
+		local.writeUInt32LE(0x04034b50, 0)
+		local.writeUInt16LE(20, 4)
+		local.writeUInt16LE(8, 8)
+		local.writeUInt32LE(crc, 14)
+		local.writeUInt32LE(packed.length, 18)
+		local.writeUInt32LE(data.length, 22)
+		local.writeUInt16LE(n.length, 26)
+		const central = Buffer.alloc(46)
+		central.writeUInt32LE(0x02014b50, 0)
+		central.writeUInt16LE(20, 4)
+		central.writeUInt16LE(20, 6)
+		central.writeUInt16LE(8, 10)
+		central.writeUInt32LE(crc, 16)
+		central.writeUInt32LE(packed.length, 20)
+		central.writeUInt32LE(data.length, 24)
+		central.writeUInt16LE(n.length, 28)
+		central.writeUInt32LE(at, 42)
+		const body = Buffer.concat([local, n, packed])
+		bodies.push(body)
+		dir.push(Buffer.concat([central, n]))
+		at += body.length
+	}
+	const central = Buffer.concat(dir)
+	const end = Buffer.alloc(22)
+	end.writeUInt32LE(0x06054b50, 0)
+	end.writeUInt16LE(files.length, 8)
+	end.writeUInt16LE(files.length, 10)
+	end.writeUInt32LE(central.length, 12)
+	end.writeUInt32LE(at, 16)
+	return Buffer.concat([...bodies, central, end])
+}
+
+async function eventually<T>(what: string, f: () => Promise<T | undefined>): Promise<T> {
+	for (let i = 0; i < 200; i++) {
+		const v = await f()
+		if (v !== undefined) return v
+		await new Promise((r) => setTimeout(r, 50))
+	}
+	throw new Error(`timed out waiting for ${what}`)
+}
+
+test('Go by GoLand: fetched, its terms accepted, started as its extension starts it, and kept up to date', async () => {
+	const home = mkdtempSync(join(tmpdir(), 'hangar-goland-'))
+	const project = join(home, 'project')
+	mkdirSync(project)
+	const builds = join(home, '.local/share/hangar/goland-server')
+	const platform = `${process.platform === 'darwin' ? 'darwin' : 'linux'}-${process.arch === 'arm64' ? 'arm64' : 'x64'}`
+	// The server's builds as JetBrains publishes them: an archive of its
+	// folder, with its launcher and its terms beside it.
+	const archives = new Map<string, Buffer>()
+	const build = (server: string, terms: string) => {
+		const stage = mkdtempSync(join(tmpdir(), 'hangar-goland-build-'))
+		const top = join(stage, `goland-server-${server}`)
+		mkdirSync(join(top, 'bin'), { recursive: true })
+		writeFileSync(join(top, 'EULA.txt'), terms)
+		const launcher = join(top, 'bin', 'intellij-server')
+		writeFileSync(launcher, `#!/bin/sh\nFAKE_BUILD=${server} exec "${process.execPath}" "${join(import.meta.dirname, 'fake-goland.mjs')}" "$@"\n`)
+		chmodSync(launcher, 0o755)
+		execFileSync('tar', ['czf', join(stage, 'server.tar.gz'), '-C', stage, `goland-server-${server}`])
+		archives.set(server, readFileSync(join(stage, 'server.tar.gz')))
+	}
+	// The extension's versions, each naming its server's build.
+	const versions = new Map<string, string>()
+	let latest = ''
+	let geo = 451
+	const http = createServer((req, res) => {
+		const base = `http://127.0.0.1:${(http.address() as { port: number }).port}`
+		const url = req.url ?? ''
+		if (url === '/geo') {
+			res.writeHead(geo, geo === 451 ? { 'error-message': 'Not here' } : {}).end()
+		} else if (url === '/feed/latest') {
+			res.setHeader('content-type', 'application/json')
+			res.end(JSON.stringify({ version: latest, downloads: { [platform]: `${base}/package/${latest}.vsix` } }))
+		} else if (url.startsWith('/package/')) {
+			const server = versions.get(url.slice('/package/'.length, -'.vsix'.length))!
+			const archive = archives.get(server)!
+			const bundle = {
+				url: `${base}/server/${server}.tar.gz`,
+				version: server,
+				archiveName: `goland-server-${server}.tar.gz`,
+				sha256: createHash('sha256').update(archive).digest('hex'),
+			}
+			res.end(zipOf([['extension/package.json', '{}'], ['extension/server-bundle.json', JSON.stringify(bundle)]]))
+		} else if (url.startsWith('/server/')) {
+			const archive = archives.get(url.slice('/server/'.length, -'.tar.gz'.length))!
+			res.writeHead(200, { 'content-length': archive.length }).end(archive)
+		} else {
+			res.writeHead(404).end()
+		}
+	})
+	await new Promise<void>((r) => http.listen(0, '127.0.0.1', r))
+	const base = `http://127.0.0.1:${(http.address() as { port: number }).port}`
+	const publish = (version: string, server: string, terms: string) => {
+		build(server, terms)
+		versions.set(version, server)
+		latest = version
+	}
+	const at = join(home, 'code.sock')
+	const { XDG_DATA_HOME: _, ...env } = process.env
+	const svc = spawn(process.env.HANGAR_CODE_BIN!, ['code', '--socket', at, '--root', project], {
+		stdio: 'inherit',
+		env: { ...env, HOME: home, HANGAR_GOLAND_FEED: `${base}/feed`, HANGAR_GOLAND_GEO: `${base}/geo` },
+	})
+	await until('the service to listen', () => existsSync(at))
+	const a = new Client(at)
+	const status = () => a.call('goland.status')
+	const initialize = async (n: number, id: number) => {
+		a.sendLsp(n, { jsonrpc: '2.0', id, method: 'initialize', params: { capabilities: {} } })
+		await until(`answer ${id}`, () => a.lsp.some((m) => m.server === n && m.msg.id === id))
+		return a.lsp.find((m) => m.server === n && m.msg.id === id)!.msg.result
+	}
+	try {
+		await a.call('hello')
+		await a.call('trust.grant')
+		publish('1.0.0', '1', 'Terms one')
+
+		// Chosen, it is looked up; JetBrains saying it may not be used
+		// where the environment is, nothing is fetched.
+		await a.call('settings.set', { settings: { goServer: 'goland' } })
+		const refused = await eventually('the look to be refused', async () => {
+			const s = await status()
+			return s.state === 'unavailable' ? s : undefined
+		})
+		assert.equal(refused.message, 'Not here')
+		assert.match((await a.call('lsp.start', { language: 'go' })).missing, /unavailable here: Not here/)
+		assert.equal(existsSync(join(builds, '1')), false)
+
+		// Fetched where it may be used: the person is to accept its terms.
+		geo = 200
+		await a.call('goland.check')
+		const offered = await eventually('its terms', async () => {
+			const s = await status()
+			return s.state === 'terms' ? s : undefined
+		})
+		const hash = createHash('sha256').update('Terms one').digest('hex').slice(0, 16)
+		assert.deepEqual([offered.terms, offered.hash, offered.version, offered.server], ['Terms one', hash, '1.0.0', '1'])
+		const waiting = await a.call('lsp.start', { language: 'go' })
+		assert.match(waiting.missing, /accept JetBrains' terms/)
+		assert.equal(waiting.goland.state, 'terms')
+
+		// Accepted, it starts as its extension starts it.
+		const goland = { eula: hash, region: 'europe', dataSharing: 'anonymous', jvmArgs: ['-Xmx3g'] }
+		await a.call('settings.set', { settings: { goServer: 'goland', goland } })
+		assert.equal((await status()).state, 'ready')
+		const first = await a.call('lsp.start', { language: 'go' })
+		assert.equal(typeof first.server, 'number')
+		const one = await initialize(first.server, 1)
+		assert.equal(one.serverInfo.version, '1')
+		assert.deepEqual(one.started, {
+			args: ['--stdio', '--eula', hash],
+			region: 'europe',
+			sharing: 'anonymous',
+			jvm: '-Xmx3g',
+			init: { workspaceId: `${first.root}#goland-server` },
+		})
+
+		// A newer build is put in place, and the server on the older one
+		// started again on it; the build before is kept.
+		publish('1.0.1', '2', 'Terms one')
+		await a.call('goland.check')
+		await eventually('the newer build', async () => ((await status()).server === '2' ? true : undefined))
+		await until('the server on the older build to stop', () =>
+			a.events.some((e) => e.event === 'lsp.exited' && e.params.server === first.server && e.params.why === 'Go by GoLand was updated'),
+		)
+		const second = await a.call('lsp.start', { language: 'go' })
+		assert.equal((await initialize(second.server, 2)).serverInfo.version, '2')
+		assert.equal(existsSync(join(builds, '1')), true)
+
+		// A build with other terms waits for them to be accepted; the
+		// build two before is removed.
+		publish('1.0.2', '3', 'Terms two')
+		await a.call('goland.check')
+		const again = await eventually('the newer terms', async () => {
+			const s = await status()
+			return s.server === '3' ? s : undefined
+		})
+		assert.equal(again.state, 'terms')
+		assert.equal(again.terms, 'Terms two')
+		assert.equal(existsSync(join(builds, '1')), false)
+		assert.equal(existsSync(join(builds, '2')), true)
+	} finally {
+		a.close()
+		svc.kill()
+		http.close()
 	}
 })
