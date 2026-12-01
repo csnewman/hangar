@@ -651,6 +651,29 @@ impl Shell {
             }))
     }
 
+    /// "Update available", opening the This Hangar page of a Hangar the app
+    /// made, where it is updated.
+    fn update_link(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        place: &str,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let place = place.to_string();
+        div()
+            .id(id)
+            .text_color(p.accent)
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .child("Update available")
+            .on_click(cx.listener(move |s, _, window, cx| {
+                cx.stop_propagation();
+                let page = crate::prefs::Page::Hangar(place.clone());
+                s.open_settings(Some(page), window, cx);
+            }))
+    }
+
     /// Opens the form adding a place, at a place's address, to sign it in
     /// again.
     pub fn sign_in_again(&mut self, place: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1549,6 +1572,8 @@ impl Shell {
             let (ctone, state, warn) = model::connection(&g.connection);
             let signed_out = g.connection == crate::place::Connection::SignIn;
             let offline = matches!(g.connection, crate::place::Connection::Offline { .. });
+            // What the connection says comes first: an update waits for it.
+            let update = state.is_none() && self.places.read(cx).update_for(&g.place).is_some();
             let open = !self.collapsed.contains(&g.place);
             let id = g.place.clone();
             let mut group = v_flex().gap(px(1.)).child(
@@ -1613,6 +1638,18 @@ impl Shell {
                                 })
                                 .into_any_element()
                         })
+                    })
+                    .when(update, |d| {
+                        d.child(
+                            self.update_link(
+                                SharedString::from(format!("sidebar-update-{}", g.place)),
+                                &g.place,
+                                p,
+                                cx,
+                            )
+                            .ml_auto()
+                            .text_size(px(10.5)),
+                        )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.collapsed.remove(&id) {
@@ -1892,6 +1929,8 @@ impl Shell {
                     let (ctone, state, warn) = model::connection(&g.connection);
                     let signed_out = g.connection == crate::place::Connection::SignIn;
                     let offline = matches!(g.connection, crate::place::Connection::Offline { .. });
+                    let update =
+                        state.is_none() && self.places.read(cx).update_for(&g.place).is_some();
                     body = body.child(
                         v_flex()
                             .gap(px(8.))
@@ -1947,6 +1986,20 @@ impl Shell {
                                                 })
                                                 .into_any_element()
                                         })
+                                    })
+                                    .when(update, |d| {
+                                        d.child(
+                                            self.update_link(
+                                                SharedString::from(format!(
+                                                    "home-update-{}",
+                                                    g.place
+                                                )),
+                                                &g.place,
+                                                p,
+                                                cx,
+                                            )
+                                            .text_size(px(11.)),
+                                        )
                                     }),
                             )
                             .child(grid(

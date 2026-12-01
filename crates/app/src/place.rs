@@ -92,6 +92,8 @@ pub enum Connection {
 pub enum Update {
     Connection(Connection),
     Me(Me),
+    /// What the server says it is: its program and build.
+    Server(String),
     /// Every environment, replacing what was known.
     Snapshot(Vec<Environment>),
     /// A stream resumed: the environments changed since, and the IDs of
@@ -115,6 +117,9 @@ pub struct PlaceState {
     pub environments: Vec<Environment>,
     /// When it last had every environment from the server.
     pub synced_at: Option<DateTime<Utc>>,
+    /// What the server last said it is: its program and build.
+    #[serde(default)]
+    pub server: Option<String>,
 }
 
 impl PlaceState {
@@ -122,6 +127,7 @@ impl PlaceState {
         match u {
             Update::Connection(c) => self.connection = c,
             Update::Me(me) => self.me = Some(me),
+            Update::Server(s) => self.server = Some(s),
             Update::Snapshot(mut envs) => {
                 envs.sort_by_key(|e| e.created_at);
                 self.environments = envs;
@@ -275,6 +281,9 @@ fn session(
         // Told as the HTTP status for "upgrade required", which no
         // request returns.
         return (false, api::Error::Status(426, version.server));
+    }
+    if !send(Update::Server(version.server)) {
+        return (false, api::Error::Transport("stopped".into()));
     }
     match client.me() {
         Ok(me) => {

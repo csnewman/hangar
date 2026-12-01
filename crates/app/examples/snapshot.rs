@@ -50,6 +50,8 @@
 //! SNAPSHOT_PLACE=JSON adds a place for the run (a `PlaceConfig`, such as
 //! one made on a Proxmox, whose This Hangar page SNAPSHOT_SETTINGS=hangar
 //! opens);
+//! SNAPSHOT_UPDATE=VERSION has VERSION the latest release, and the first
+//! place made on a Proxmox online running another, so it has an update;
 //! SNAPSHOT_STEPS="click X,Y; scroll X,Y,DY; press KEYS; type TEXT; wait S"
 //! runs steps in turn after the clicks: a click, the wheel turned DY
 //! pixels down over a point, keys pressed, text typed, a wait;
@@ -148,6 +150,27 @@ fn main() {
             let shell = shell.unwrap();
             cx.spawn(async move |cx| {
                 settle(cx, handle.into(), Duration::from_secs(3)).await;
+                if let Ok(latest) = std::env::var("SNAPSHOT_UPDATE") {
+                    let _ = handle.update(cx, |_, _, cx| {
+                        places.update(cx, |p, cx| {
+                            let made = p
+                                .list()
+                                .iter()
+                                .find(|(c, _)| c.proxmox.is_some())
+                                .map(|(c, _)| c.id.clone());
+                            if let Some(id) = made {
+                                use hangar_app::place::{Connection, Update};
+                                p.apply(&id, Update::Connection(Connection::Online), cx);
+                                p.apply(
+                                    &id,
+                                    Update::Server("hangar-server 0123456789ab".into()),
+                                    cx,
+                                );
+                            }
+                            p.learnt_release(latest, cx);
+                        })
+                    });
+                }
                 if std::env::var("SNAPSHOT_HOME").as_deref() == Ok("place") {
                     let _ = handle.update(cx, |_, _, cx| {
                         shell.update(cx, |s, cx| s.set_home_mode(HomeMode::Place, cx))

@@ -16,6 +16,14 @@ use crate::store::{self, Dirs, Tokens};
 /// burst of them is one write.
 const SAVE_AFTER: Duration = Duration::from_secs(2);
 
+/// How long after the app starts the latest release is first looked up,
+/// how often again, how soon after a failed lookup, and how often it is
+/// seen whether the app has made a Hangar to look it up for.
+const RELEASES_FIRST: Duration = Duration::from_secs(10);
+const RELEASES_EVERY: Duration = Duration::from_secs(6 * 3600);
+const RELEASES_RETRY: Duration = Duration::from_secs(15 * 60);
+const RELEASES_IDLE: Duration = Duration::from_secs(60);
+
 struct Link {
     client: Option<Client>,
     _connector: Option<Connector>,
@@ -36,6 +44,10 @@ pub struct Places {
     /// Places moved to another ID this run (from, to), for views that
     /// still hold the one they had.
     moves: Vec<(String, String)>,
+    /// The latest published release of a Hangar the app makes, looked up
+    /// while the app has made one.
+    latest_release: Option<String>,
+    _releases: Option<Task<()>>,
     /// A failed action, to be shown.
     pub error: Option<String>,
 }
@@ -74,6 +86,8 @@ impl Places {
             transient: transient_ids,
             connects: true,
             moves: vec![],
+            latest_release: None,
+            _releases: None,
             places: vec![],
             links: vec![],
             updates: tx,
@@ -83,7 +97,64 @@ impl Places {
         for config in listed {
             this.add_listed(config);
         }
+        this._releases = Some(Self::watch_releases(cx));
         this
+    }
+
+    /// Looks up the latest published release now and then, while the app
+    /// has made a Hangar and places connect.
+    fn watch_releases(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let mut wait = RELEASES_FIRST;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let Ok(wanted) = this.update(cx, |p, _| {
+                    p.connects && p.places.iter().any(|(c, _)| c.proxmox.is_some())
+                }) else {
+                    return;
+                };
+                if !wanted {
+                    wait = RELEASES_IDLE;
+                    continue;
+                }
+                let latest = cx
+                    .background_spawn(async { crate::release::latest().ok() })
+                    .await;
+                wait = match latest {
+                    Some(v) => {
+                        if this.update(cx, |p, cx| p.learnt_release(v, cx)).is_err() {
+                            return;
+                        }
+                        RELEASES_EVERY
+                    }
+                    None => RELEASES_RETRY,
+                };
+            }
+        })
+    }
+
+    /// The latest published release, as last learnt.
+    pub fn latest_release(&self) -> Option<&str> {
+        self.latest_release.as_deref()
+    }
+
+    /// Takes the latest published release, as the lookup or This Hangar's
+    /// page finds it.
+    pub fn learnt_release(&mut self, version: String, cx: &mut Context<Self>) {
+        if self.latest_release.as_deref() != Some(version.as_str()) {
+            self.latest_release = Some(version);
+            cx.notify();
+        }
+    }
+
+    /// The release a Hangar the app made can be updated to, when it runs
+    /// another, as its server last said.
+    pub fn update_for(&self, id: &str) -> Option<String> {
+        let (config, state) = self.get(id)?;
+        config.proxmox.as_ref()?;
+        let latest = self.latest_release.as_deref()?;
+        let runs = crate::release::build_of(state.server.as_deref()?);
+        crate::release::outdated(runs, latest).then(|| latest.to_string())
     }
 
     /// Places that never connect: what was last known of each, and

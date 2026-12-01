@@ -16,6 +16,7 @@ use hangar_proxmox::hangar::{self, Found, Made, Proxmox, Web};
 use crate::palette::{self, Palette};
 use crate::place::{Connection, PlaceConfig, ProxmoxPlace};
 use crate::places::Places;
+use crate::release::{build_of, short};
 use crate::ui::{button, disabled, primary};
 use crate::webform::{WebForm, WebFormEvent};
 
@@ -460,7 +461,7 @@ impl ThisHangarView {
             let runs = client
                 .and_then(|c| c.version().ok())
                 .map(|v| build_of(&v.server).to_string());
-            let latest = latest_version().ok();
+            let latest = crate::release::latest().ok();
             (runs, latest)
         });
         self.work = Some(cx.spawn(async move |this, cx| {
@@ -468,6 +469,9 @@ impl ThisHangarView {
             let _ = this.update(cx, |v, cx| {
                 v.runs = runs;
                 v.latest = latest;
+                if let Some(l) = v.latest.clone() {
+                    v.places.update(cx, |p, cx| p.learnt_release(l, cx));
+                }
                 // An upgrade ends once the Hangar says which release it runs.
                 if v.now.as_deref() == Some(CHECKING)
                     && let Doing::Upgraded(want) = &v.doing
@@ -605,21 +609,6 @@ fn cache_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("hangar-proxmox-release"))
 }
 
-/// The latest published release's version, as its image's label says.
-fn latest_version() -> std::io::Result<String> {
-    hangar::release_version(&format!("{}:latest", hangar::RELEASE_ISO_IMAGE))
-}
-
-fn short(v: &str) -> String {
-    v.chars().take(12).collect()
-}
-
-/// The build in a server's description of itself ("hangar-server 0.44"),
-/// which names the program first.
-fn build_of(server: &str) -> &str {
-    server.rsplit(' ').next().unwrap_or(server)
-}
-
 /// Its VM, and its size when the app made it.
 fn vm_line(at: &ProxmoxPlace) -> String {
     let mut s = format!("{} {}-hangar", at.vmid, at.prefix);
@@ -660,12 +649,27 @@ impl Render for ThisHangarView {
                     ),
                 )
         };
-        let newer = match (&self.runs, &self.latest) {
-            (Some(r), Some(l)) => !l.starts_with(r.as_str()) && !r.starts_with(l.as_str()),
+        // What this page has looked up, else what the app knows already.
+        let (runs, latest) = {
+            let places = self.places.read(cx);
+            let server = places
+                .get(&self.place)
+                .and_then(|(_, s)| s.server.as_deref());
+            (
+                self.runs
+                    .clone()
+                    .or_else(|| server.map(|s| build_of(s).to_string())),
+                self.latest
+                    .clone()
+                    .or_else(|| places.latest_release().map(str::to_string)),
+            )
+        };
+        let newer = match (&runs, &latest) {
+            (Some(r), Some(l)) => crate::release::outdated(r, l),
             _ => false,
         };
         let (done, now) = (self.done.clone(), self.now.clone());
-        let (release_note, release_aside) = match (&self.doing, &self.runs, &self.latest) {
+        let (release_note, release_aside) = match (&self.doing, &runs, &latest) {
             (Doing::Upgrading, ..) => ("Upgrading…".to_string(), None),
             (Doing::Upgraded(v), ..) => (format!("Upgraded to {}", short(v)), None),
             (_, Some(r), Some(l)) if newer => (

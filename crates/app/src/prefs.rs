@@ -842,7 +842,17 @@ impl SettingsView {
                 )
             })
             .collect();
-        let mut groups: Vec<(String, String, Vec<Page>, Option<&'static str>)> = vec![
+        let updates: Vec<String> = {
+            let places = self.places.read(cx);
+            places
+                .list()
+                .iter()
+                .filter(|(c, _)| places.update_for(&c.id).is_some())
+                .map(|(c, _)| c.id.clone())
+                .collect()
+        };
+        type Note = Option<(&'static str, gpui::Hsla)>;
+        let mut groups: Vec<(String, String, Vec<Page>, Note)> = vec![
             ("app".into(), "App".into(), Page::APP.to_vec(), None),
             (
                 "sync".into(),
@@ -870,7 +880,14 @@ impl SettingsView {
             if made {
                 pages.insert(0, Page::Hangar(id.clone()));
             }
-            groups.push((id, name, pages, signed_out.then_some("Sign in…")));
+            let note = if signed_out {
+                Some(("Sign in…", p.wait))
+            } else if updates.contains(&id) {
+                Some(("Update available", p.accent))
+            } else {
+                None
+            };
+            groups.push((id, name, pages, note));
         }
         let mut list = v_flex().gap(px(1.));
         for (key, title, pages, note) in groups {
@@ -894,10 +911,10 @@ impl SettingsView {
                     .hover(|s| s.bg(p.surface_2))
                     .child(if folded { "▸" } else { "▾" })
                     .child(div().flex_1().truncate().child(title))
-                    .when_some(note, |d, n| {
+                    .when_some(note, |d, (n, color)| {
                         d.child(
                             div()
-                                .text_color(p.wait)
+                                .text_color(color)
                                 .font_weight(FontWeight::NORMAL)
                                 .child(n),
                         )
@@ -934,9 +951,11 @@ impl SettingsView {
                     other => format!("settings-node-{}", other.title().to_lowercase()),
                 };
                 let go = page.clone();
+                let update = matches!(&page, Page::Hangar(pl) if updates.contains(pl));
                 list = list.child(
-                    div()
+                    h_flex()
                         .id(SharedString::from(id))
+                        .gap(px(6.))
                         .pl(px(22.))
                         .pr(px(6.))
                         .py(px(2.))
@@ -944,7 +963,10 @@ impl SettingsView {
                         .cursor_pointer()
                         .when(on, |d| d.bg(p.selection))
                         .when(!on, |d| d.hover(|s| s.bg(p.surface_2)))
-                        .child(page.title())
+                        .child(div().flex_1().truncate().child(page.title()))
+                        .when(update, |d| {
+                            d.child(div().size(px(6.)).flex_none().rounded_full().bg(p.accent))
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| this.show(go.clone(), cx))),
                 );
             }

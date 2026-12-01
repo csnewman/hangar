@@ -256,3 +256,46 @@ fn an_environment_is_reset_and_deleted() {
         ]
     );
 }
+
+/// A Hangar the app made has an update once the latest release is
+/// another than the one its server says it runs, the same commit
+/// shortened being none; a server the app did not make has none.
+#[gpui::test]
+fn a_hangar_running_another_release_has_an_update(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+    use hangar_app::place::{PlaceConfig, ProxmoxPlace};
+    use hangar_app::places::Places;
+    use hangar_app::store::MemoryTokens;
+
+    let places = cx.new(|cx| Places::offline(std::sync::Arc::new(MemoryTokens::default()), cx));
+    places.update(cx, |p, cx| {
+        let place = |id: &str, made: bool| PlaceConfig {
+            id: id.into(),
+            name: id.into(),
+            url: format!("https://{id}.example.com"),
+            proxmox: made.then(ProxmoxPlace::default),
+            ..Default::default()
+        };
+        p.add_for_run(place("made", true), cx);
+        p.add_for_run(place("server", false), cx);
+        p.learnt_release("fedcba9876543210".into(), cx);
+        assert_eq!(p.update_for("made"), None, "nothing known of what it runs");
+
+        for id in ["made", "server"] {
+            p.apply(
+                id,
+                Update::Server("hangar-server 0123456789abcdef".into()),
+                cx,
+            );
+        }
+        assert_eq!(p.update_for("made").as_deref(), Some("fedcba9876543210"));
+        assert_eq!(
+            p.update_for("server"),
+            None,
+            "a server the app did not make"
+        );
+
+        p.learnt_release("0123456789ab".into(), cx);
+        assert_eq!(p.update_for("made"), None, "the release it runs, shortened");
+    });
+}

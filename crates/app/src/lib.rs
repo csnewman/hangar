@@ -67,6 +67,7 @@ pub mod problems;
 pub mod project;
 pub mod props;
 pub mod relay;
+pub mod release;
 pub mod renderstats;
 pub mod rfb;
 pub mod search;
