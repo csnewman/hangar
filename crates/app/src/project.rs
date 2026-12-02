@@ -1233,13 +1233,32 @@ impl ProjectView {
 
     /// Shows a file in the tree: the project holding it open (or, in the
     /// machine's files, /), the folders down to it expanded, and it
-    /// selected. False when the file is in no project the tree shows.
+    /// selected. A file in a project inside another is shown in the
+    /// project the row selected is in when that row is the file (the one
+    /// it was opened from), else in the innermost. False when the file is
+    /// in no project the tree shows.
     pub fn reveal(&mut self, abs: &str, cx: &mut Context<Self>) -> bool {
-        let at = self.projects.iter().enumerate().find_map(|(i, p)| {
+        let within = |p: &Project| {
             let root = p.root.trim_end_matches('/');
-            abs.strip_prefix(&format!("{root}/"))
-                .map(|rel| (i, p.root.clone(), rel.to_string()))
+            abs.strip_prefix(&format!("{root}/")).map(str::to_string)
+        };
+        let selected = self.selected.as_ref().and_then(|s| {
+            let i = self
+                .projects
+                .iter()
+                .position(|p| Some(&p.root) == s.root.as_ref())?;
+            (within(&self.projects[i]).as_ref() == Some(&s.path)).then_some(i)
         });
+        let at = selected
+            .or_else(|| {
+                (0..self.projects.len())
+                    .filter(|&i| within(&self.projects[i]).is_some())
+                    .max_by_key(|&i| self.projects[i].root.len())
+            })
+            .and_then(|i| {
+                let rel = within(&self.projects[i])?;
+                Some((i, self.projects[i].root.clone(), rel))
+            });
         match (self.scope, at) {
             (Scope::Projects, None) => return false,
             (Scope::Projects, Some((i, root, rel))) => {
