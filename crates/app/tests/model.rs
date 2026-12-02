@@ -155,6 +155,34 @@ fn each_state_is_a_card() {
         model::card(&place(), &starting, now()).lines[0].text,
         "Booting"
     );
+    // Under the step, what it is doing as the worker says, and how far it
+    // has got; nothing when the worker says only what the step does.
+    starting.progress = Some(StartProgress {
+        step: "workspace".into(),
+        done: Some(1234),
+        total: Some(2742),
+        unit: Some("objects".into()),
+        rate: None,
+    });
+    starting.reason = Some("cloning git@github.com:a/b.git: receiving objects".into());
+    let c = model::card(&place(), &starting, now());
+    let lines: Vec<&str> = c.lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        lines,
+        [
+            "Setting up the workspace",
+            "Cloning git@github.com:a/b.git: receiving objects · 45%"
+        ]
+    );
+    starting.progress = Some(StartProgress {
+        step: "profile".into(),
+        done: None,
+        total: None,
+        unit: None,
+        rate: None,
+    });
+    starting.reason = Some("syncing the profile".into());
+    assert_eq!(model::card(&place(), &starting, now()).lines.len(), 1);
     let c = model::card(&place(), &env("mobile-2", "suspended"), now());
     assert_eq!(
         (c.rank, c.tone, c.action),

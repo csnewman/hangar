@@ -240,6 +240,41 @@ fn start_step(step: &str) -> &str {
     }
 }
 
+/// What a start's step is doing, as its worker says, with how much of it is
+/// done: "Cloning git@github.com:a/b.git: receiving objects · 45%", or
+/// that git has written nothing for a while. None when it says no more
+/// than the step does.
+fn start_detail(e: &Environment, step: &str) -> Option<String> {
+    // "syncing the profile" says what "Syncing profile" does.
+    let words = |s: &str| -> Vec<String> {
+        s.split_whitespace()
+            .map(str::to_lowercase)
+            .filter(|w| !matches!(w.as_str(), "the" | "its" | "a"))
+            .collect()
+    };
+    let reason = e.reason.as_deref().unwrap_or_default().trim();
+    let mut detail = if reason.is_empty() || words(reason) == words(step) {
+        String::new()
+    } else {
+        let mut c = reason.chars();
+        c.next()
+            .map(|f| f.to_uppercase().chain(c).collect())
+            .unwrap_or_default()
+    };
+    if let Some(p) = &e.progress
+        && let (Some(done), Some(total)) = (p.done, p.total)
+        && total > 0
+    {
+        let pct = (done.clamp(0, total) * 100 / total).to_string() + "%";
+        detail = if detail.is_empty() {
+            pct
+        } else {
+            format!("{detail} · {pct}")
+        };
+    }
+    (!detail.is_empty()).then_some(detail)
+}
+
 /// A step as the middle of a sentence: "Run the tests" becomes "run the
 /// tests", and "API docs" stays as it is.
 fn lower_first(s: &str) -> String {
@@ -375,6 +410,9 @@ pub fn card(place: &PlaceConfig, e: &Environment, now: DateTime<Utc>) -> Card {
                 .map(|p| start_step(&p.step))
                 .unwrap_or("Waiting for a worker");
             lines.push(line(step, LineKind::Plain));
+            if let Some(detail) = start_detail(e, step) {
+                lines.push(line(detail, LineKind::Muted));
+            }
             Look {
                 rank: Rank::Starting,
                 tone: Tone::Busy,
