@@ -320,7 +320,13 @@ async fn a_clone_git_has_gone_quiet_in_fails_saying_so() {
     assert!(!d.join(provision::PROVISIONED_MARK).exists());
 
     // The step said where git was, then each minute that it had gone quiet.
-    let said: Vec<String> = steps.0.lock().unwrap().iter().map(|s| s.1.clone()).collect();
+    let said: Vec<String> = steps
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.1.clone())
+        .collect();
     let at = said
         .iter()
         .position(|s| s == "cloning https://example.com/a/b.git: receiving objects")
