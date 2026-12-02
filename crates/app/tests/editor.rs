@@ -401,3 +401,39 @@ fn places_move_with_edits() {
     assert_eq!(moved(6, 6, 6, 9), 9);
     assert_eq!(moved(5, 6, 6, 9), 5);
 }
+
+/// Find (⌘F) in the editor takes what is typed whole: each letter follows
+/// the last rather than taking its place.
+#[gpui::test]
+fn find_keeps_every_letter_typed(cx: &mut TestAppContext) {
+    use gpui::AppContext;
+    cx.update(gpui_component::init);
+    let mut state = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let s = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("rust")
+                .line_number(true)
+                .searchable(true)
+        });
+        state = Some(s.clone());
+        gpui_component::Root::new(cx.new(|_| Narrow { state: s }), window, cx)
+    });
+    let state = state.unwrap();
+    cx.update(|window, cx| {
+        state.update(cx, |e, cx| {
+            let text: String = (0..200).map(|i| format!("let abc{i} = {i};\n")).collect();
+            e.set_value(text, window, cx);
+            e.focus(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(gpui_component::input::Search);
+    cx.run_until_parked();
+    for c in ["a", "b", "c"] {
+        cx.simulate_input(c);
+        cx.run_until_parked();
+    }
+    let query = state.read_with(cx, |e, _| e.search_session().query.clone());
+    assert_eq!(query, "abc");
+}

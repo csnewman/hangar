@@ -170,4 +170,21 @@ fn line_commands_change_the_document(cx: &mut TestAppContext) {
     // Undo takes each back, one at a time.
     cx.simulate_keystrokes(&key("ctrl", "z"));
     assert_eq!(text(cx), "fn a() {\n    two();\n    one();\n}\n");
+
+    // Find takes each letter typed after the last.
+    cx.simulate_keystrokes(&key("ctrl", "f"));
+    cx.run_until_parked();
+    for c in ["o", "n", "e"] {
+        cx.simulate_input(c);
+        cx.run_until_parked();
+    }
+    let query = doc.read_with(cx, |d, cx| {
+        d.editor().read(cx).search_session().query.clone()
+    });
+    assert_eq!(query, "one", "the query typed into Find");
+    assert_eq!(
+        text(cx),
+        "fn a() {\n    two();\n    one();\n}\n",
+        "the file untouched"
+    );
 }
