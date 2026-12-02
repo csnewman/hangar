@@ -37,6 +37,25 @@ pub const RECLAIM_FILE: &str = "/run/hangar/memory-reclaim";
 /// host to read while it runs.
 const CLONE_LOG: &str = "/run/hangar-clone.log";
 
+/// How long git may write nothing before a clone is taken to be stuck.
+/// While anything moves git's progress does, the remote's counting and
+/// Git LFS's downloads included, and a connection that cannot be made
+/// gives up well within it.
+pub const CLONE_QUIET: Duration = Duration::from_secs(600);
+
+/// How long git may write nothing before the step says so, and how often
+/// it says so again.
+const CLONE_QUIET_SAY: Duration = Duration::from_secs(60);
+
+/// The longest a clone may take however it is going: a large repository
+/// over a slow link takes hours, and a stuck one is caught by CLONE_QUIET.
+const CLONE_MAX: Duration = Duration::from_secs(6 * 3600);
+
+/// Prints the size of the file $2, then what it holds from byte $1 up to
+/// that size: what was written since the last read, and nothing twice.
+const READ_FROM: &str = "n=$(wc -c < \"$2\") && [ \"$n\" -ge \"$1\" ] && echo \"$n\" && \
+                         tail -c +\"$(($1 + 1))\" \"$2\" | head -c \"$((n - $1))\"";
+
 /// How long a boot waits for the owner's profile.
 const PROFILE_WAIT: Duration = Duration::from_secs(120);
 
@@ -320,12 +339,38 @@ async fn done(sess: &Session, cmd: &[&str]) -> bool {
         .is_ok_and(|o| o.code == 0)
 }
 
+/// What a file in the guest holds from byte `from`: its size and the rest;
+/// None while it is not there.
+async fn read_from(sess: &Session, path: &str, from: u64) -> io::Result<Option<(u64, String)>> {
+    let from = from.to_string();
+    let o = sess
+        .exec(
+            Duration::from_secs(5),
+            &["sh", "-c", READ_FROM, "sh", &from, path],
+        )
+        .await?;
+    if o.code != 0 {
+        return Ok(None);
+    }
+    let (size, rest) = o.stdout.split_once('\n').unwrap_or((&o.stdout, ""));
+    Ok(size.trim().parse().ok().map(|n| (n, rest.to_string())))
+}
+
 /// Runs a clone, reporting git's progress as it goes. git writes its
 /// progress to the log rather than to the reply, which comes only when the
-/// command exits; the log is read once a second meanwhile. A failure is
-/// explained by the line that names what went wrong, not by git's closing
-/// advice.
-async fn clone(sess: &Session, r: &dyn Reporter, url: &str, cmd: &[String]) -> io::Result<()> {
+/// command exits; the log is read once a second meanwhile, each line git
+/// finishes going to the environment's log. A git that has written nothing
+/// for a minute is said to have, every minute, and one that has written
+/// nothing for CLONE_QUIET has the clone fail with the last it wrote. A
+/// failure is explained by the line that names what went wrong, not by
+/// git's closing advice.
+async fn clone(
+    sess: &Session,
+    r: &dyn Reporter,
+    log: &Log,
+    url: &str,
+    cmd: &[String],
+) -> io::Result<()> {
     let what = format!("cloning {url}");
     let mut full: Vec<&str> = vec![
         "sh",
@@ -335,20 +380,62 @@ async fn clone(sess: &Session, r: &dyn Reporter, url: &str, cmd: &[String]) -> i
         CLONE_LOG,
     ];
     full.extend(cmd.iter().map(String::as_str));
-    let cloning = sess.exec(Duration::from_secs(900), &full);
+    let cloning = sess.exec(CLONE_MAX, &full);
     tokio::pin!(cloning);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.tick().await;
+    let mut read = 0;
+    let mut lines = gitout::Lines::default();
+    let mut last = String::new();
+    let mut heard = tokio::time::Instant::now();
+    let mut quiet_said = 0;
+    let mut unreadable = false;
     let out = loop {
         tokio::select! {
             out = &mut cloning => break out,
             _ = tick.tick() => {
-                if let Ok(o) = sess.exec(Duration::from_secs(5), &["tail", "-c", "512", CLONE_LOG]).await
-                    && o.code == 0
-                    && let Some((stage, d, t)) = gitout::progress(&o.stdout)
-                {
-                    r.step(Step::Workspace, &format!("{what}: {}", stage.to_lowercase()));
-                    r.measure(d, t, "objects");
+                match read_from(sess, CLONE_LOG, read).await {
+                    Ok(Some((size, more))) if size > read => {
+                        read = size;
+                        heard = tokio::time::Instant::now();
+                        let was_quiet = quiet_said > 0;
+                        quiet_said = 0;
+                        for l in lines.feed(&more) {
+                            log.info("git", &[("line", &l)]);
+                            last = l;
+                        }
+                        match gitout::progress(&format!("{last}\n{}", lines.pending())) {
+                            Some((stage, d, t)) => {
+                                r.step(Step::Workspace, &format!("{what}: {}", stage.to_lowercase()));
+                                r.measure(d, t, "objects");
+                            }
+                            None if was_quiet => r.step(Step::Workspace, &what),
+                            None => {}
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        if !unreadable {
+                            log.warn("could not read git's output", &[("err", &e)]);
+                        }
+                        unreadable = true;
+                    }
+                }
+                let quiet = heard.elapsed();
+                let said = git_last(&last, lines.pending());
+                if quiet >= CLONE_QUIET {
+                    return Err(err(format!(
+                        "{what}: git has written nothing for {} minutes{said}",
+                        CLONE_QUIET.as_secs() / 60
+                    )));
+                }
+                let minutes = quiet.as_secs() / CLONE_QUIET_SAY.as_secs();
+                if minutes > quiet_said {
+                    quiet_said = minutes;
+                    r.step(
+                        Step::Workspace,
+                        &format!("{what}: nothing from git for {minutes} min{said}"),
+                    );
                 }
             }
         }
@@ -362,6 +449,18 @@ async fn clone(sess: &Session, r: &dyn Reporter, url: &str, cmd: &[String]) -> i
         return Err(err(format!("{what}: {why}")));
     }
     Ok(())
+}
+
+/// The last thing git wrote, to follow a message about it: "; its last
+/// line: Cloning into 'app.cloning'...", or nothing when it has written
+/// nothing.
+fn git_last(last: &str, pending: &str) -> String {
+    let l = if pending.is_empty() { last } else { pending };
+    if l.is_empty() {
+        String::new()
+    } else {
+        format!("; its last line: {l}")
+    }
 }
 
 /// Applies an environment's template the first time it boots: its
@@ -535,6 +634,7 @@ pub async fn provision(
             clone(
                 sess,
                 r,
+                log,
                 &repo.url,
                 &git(&["clone", "--progress", "--", &repo.url, &partial]),
             )
@@ -555,6 +655,7 @@ pub async fn provision(
                 clone(
                     sess,
                     r,
+                    log,
                     &format!("{}'s submodules", repo.url),
                     &git(&[
                         "-C",

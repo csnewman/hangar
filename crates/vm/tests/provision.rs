@@ -26,6 +26,40 @@ fn git_progress() {
         Some(("Resolving deltas".into(), 80, 800))
     );
     assert_eq!(gitout::progress("Cloning into 'x'...\n"), None);
+    // The remote's counting, and Git LFS's downloads at checkout.
+    assert_eq!(
+        gitout::progress("remote: Compressing objects:  30% (300/1000)\r"),
+        Some(("Compressing objects".into(), 300, 1000))
+    );
+    assert_eq!(
+        gitout::progress("Filtering content:  50% (2/4), 1.20 GiB | 5.00 MiB/s\r"),
+        Some(("Filtering content".into(), 2, 4))
+    );
+}
+
+#[test]
+fn git_lines() {
+    let mut l = gitout::Lines::default();
+    assert_eq!(
+        l.feed("Cloning into 'x'...\nReceiving objects:  12% (330/2742)\rReceiving obj"),
+        ["Cloning into 'x'..."]
+    );
+    assert_eq!(l.pending(), "Receiving objects:  12% (330/2742)");
+    // A stage rewritten many times is one line, as it ended.
+    let mut more = String::from("ects:  13% (360/2742)\r");
+    for i in 14..100 {
+        more.push_str(&format!("Receiving objects:  {i}% ({}/2742)\r", i * 27));
+    }
+    assert_eq!(l.feed(&more), Vec::<String>::new());
+    assert_eq!(l.pending(), "Receiving objects:  99% (2673/2742)");
+    assert_eq!(
+        l.feed("Receiving objects: 100% (2742/2742), done.\nfatal: early EOF\n"),
+        [
+            "Receiving objects: 100% (2742/2742), done.",
+            "fatal: early EOF"
+        ]
+    );
+    assert_eq!(l.pending(), "");
 }
 
 #[test]
@@ -133,6 +167,9 @@ async fn ensure_disk() {
 /// it contains giving the exit code; anything else exits 0.
 type Script = Vec<(&'static str, i32, &'static str)>;
 
+/// The exit code of a command that never finishes: it gets no answer.
+const HOLD: i32 = i32::MIN;
+
 async fn scripted_guest(socket: PathBuf, script: Script, asked: Arc<Mutex<Vec<Vec<String>>>>) {
     let c = loop {
         match tokio::net::UnixStream::connect(&socket).await {
@@ -157,6 +194,9 @@ async fn scripted_guest(socket: PathBuf, script: Script, asked: Arc<Mutex<Vec<Ve
             .find(|(p, _, _)| line.contains(p))
             .map_or((0, ""), |(_, c, o)| (*c, *o));
         asked.lock().unwrap().push(cmd);
+        if code == HOLD {
+            continue;
+        }
         let reply = serde_json::json!({"id": req["id"], "code": code, "stdout": out});
         w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
     }
@@ -234,5 +274,62 @@ async fn provision() {
         .await
         .unwrap();
     assert_eq!(before, want.len());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clone_git_has_gone_quiet_in_fails_saying_so() {
+    let d = PathBuf::from(format!("/tmp/hvm-{}-quiet", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let srv = hangar_vm::agent::Server::listen_hybrid(&d.join("v"), 3).unwrap();
+    let asked = Arc::new(Mutex::new(vec![]));
+    // git got a quarter of the way and has written nothing since.
+    let script: Script = vec![
+        ("rev-parse --verify HEAD", 1, ""),
+        (" clone --progress ", HOLD, ""),
+        (
+            "wc -c",
+            0,
+            "90\nCloning into '/home/dev/b.cloning'...\nReceiving objects:  25% (500/2000)\r",
+        ),
+    ];
+    tokio::spawn(scripted_guest(d.join("v_8100"), script, asked.clone()));
+    let sess = srv.accept(Some(Duration::from_secs(5))).await.unwrap();
+
+    let mut spec: EnvironmentSpec =
+        serde_json::from_str(r#"{"id":"e","name":"q","desired":"running"}"#).unwrap();
+    spec.spec.repos = vec![Repo {
+        url: "https://example.com/a/b.git".into(),
+        path: "/home/dev/b".into(),
+        ..Default::default()
+    }];
+    let steps = Steps::default();
+    let log = hangar_vm::log::Log::default();
+    let started = tokio::time::Instant::now();
+    let e = provision::provision(&sess, &d, &spec, &steps, &log)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "cloning https://example.com/a/b.git: git has written nothing for 10 minutes; \
+         its last line: Receiving objects:  25% (500/2000)"
+    );
+    let quiet = provision::CLONE_QUIET.as_secs();
+    assert!((quiet..=quiet + 2).contains(&started.elapsed().as_secs()));
+    assert!(!d.join(provision::PROVISIONED_MARK).exists());
+
+    // The step said where git was, then each minute that it had gone quiet.
+    let said: Vec<String> = steps.0.lock().unwrap().iter().map(|s| s.1.clone()).collect();
+    let at = said
+        .iter()
+        .position(|s| s == "cloning https://example.com/a/b.git: receiving objects")
+        .expect("the clone's stage");
+    assert_eq!(
+        said[at + 1],
+        "cloning https://example.com/a/b.git: nothing from git for 1 min; \
+         its last line: Receiving objects:  25% (500/2000)"
+    );
+    assert!(said.last().unwrap().contains("nothing from git for 9 min"));
     let _ = std::fs::remove_dir_all(d);
 }
