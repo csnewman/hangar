@@ -28,7 +28,7 @@ function stepsOf(env: Environment) {
 
 // SignIn is Tailscale's login link, which a start waits at until its owner
 // has followed it.
-function SignIn({ url, small }: { url: string; small?: boolean }) {
+export function SignIn({ url, small }: { url: string; small?: boolean }) {
   return (
     <a
       className={small ? 'btn btn-primary btn-sm' : 'btn btn-primary'}
@@ -130,16 +130,18 @@ export function StartProgress({ env, onLogs }: { env: Environment; onLogs?: () =
   )
 }
 
-// StartLine is a start's progress in a line, for lists: what it is doing
-// and, where measured, how far through; with signIn, Tailscale's login link
-// where the start waits at one (a row that is itself a link has none).
-export function StartLine({ env, signIn }: { env: Environment; signIn?: boolean }) {
+// StartLine is a start's progress in a line, for lists: what it is doing,
+// cut short to the line with the whole of it on hover, and, where
+// measured, how far through.
+export function StartLine({ env }: { env: Environment }) {
   const p = env.progress
   const f = p ? fraction(p) : null
+  const reason = reasonText(env)
   return (
     <div className="reason start-line">
-      <span>{reasonText(env)}</span>
-      {signIn && p?.sign_in && <SignIn url={p.sign_in} small />}
+      <span className="start-line-text" title={reason}>
+        {reason}
+      </span>
       {f !== null && (
         <>
           <span className="start-line-bar" aria-hidden="true">

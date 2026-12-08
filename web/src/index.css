@@ -2512,6 +2512,14 @@ a.reason {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+
+.start-line-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .start-line-bar {

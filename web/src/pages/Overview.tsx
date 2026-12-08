@@ -8,7 +8,7 @@ import type { Environment } from '../api'
 import { copyText, useContextMenu, type MenuItem } from '../code/ContextMenu'
 import { formatAgo, formatMemory, formatPercent } from '../components/format'
 import { Meter, PaneBar, PaneRoot, SearchField, Segmented, Tile } from '../components/Pane'
-import { StartLine } from '../components/StartProgress'
+import { SignIn, StartLine } from '../components/StartProgress'
 import { InstallHint } from '../components/InstallHint'
 import { PhaseDot } from '../components/Status'
 import { canSuspend, useEnvironmentActions } from '../environmentActions'
@@ -317,13 +317,18 @@ function LaunchRow({ env, open, owner, phone }: { env: Environment; open: boolea
           <PhaseDot phase={env.phase} workerOnline={env.worker_online} />
           <strong>{env.phase.charAt(0).toUpperCase() + env.phase.slice(1)}</strong>
           {env.phase === 'starting' ? (
-            <StartLine env={env} signIn />
+            <StartLine env={env} />
           ) : running ? (
             env.worker && <span>on {env.worker}</span>
           ) : (
             <span>{env.reason ?? formatAgo(env.updated_at)}</span>
           )}
         </div>
+        {env.phase === 'starting' && env.progress?.sign_in && (
+          <div className="launch-sign-in">
+            <SignIn url={env.progress.sign_in} small />
+          </div>
+        )}
         {problem && <div className="action-error">{problem}</div>}
       </div>
       <div className="launch-where">

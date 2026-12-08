@@ -111,6 +111,10 @@
   white-space: nowrap;
 }
 
+.launch-sign-in .btn svg {
+  margin-left: 6px;
+}
+
 .launch-where {
   flex: 1;
   min-width: 0;
