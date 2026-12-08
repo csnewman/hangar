@@ -256,6 +256,7 @@ const settingNames: Record<TemplateSetting, string> = {
   dax: 'image mapping',
   swap: 'swap',
   memory_reclaim: 'idle memory',
+  tailscale: 'Tailscale',
   repos: 'repositories',
   projects: 'projects',
   access: 'access',

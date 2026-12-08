@@ -236,6 +236,21 @@ pub struct Spec {
     /// this value.
     #[serde(default, deserialize_with = "null")]
     pub placement: BTreeMap<String, String>,
+    /// Joins the owner's tailnet before the workspace is set up, so its
+    /// clones and programs reach what only the tailnet reaches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<Tailscale>,
+}
+
+/// How an environment joins a tailnet: as a device of its owner's, signed
+/// in by them through the login link its start shows them, reaching out
+/// to the tailnet and taking no connection from it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tailscale {
+    /// The coordination server's URL, for a tailnet run by Headscale or
+    /// another; empty is Tailscale's own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub login_server: String,
 }
 
 impl Spec {
@@ -782,6 +797,8 @@ pub enum Step {
     Network,
     /// Waits for the owner's profile to reach the guest.
     Profile,
+    /// Joins the owner's tailnet, waiting for them to sign in.
+    Tailscale,
     /// Applies the template: the hostname and the clones.
     Workspace,
     /// A step this side does not know, after those it does.
@@ -803,6 +820,11 @@ pub struct Progress {
     pub unit: String,
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub rate: f64,
+    /// Where the owner signs in for the step to go on: Tailscale's login
+    /// link. Whoever follows it makes the environment their device, so it
+    /// is shown to the owner alone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sign_in: String,
 }
 
 /// What an environment is using, measured by its worker. Rates are per

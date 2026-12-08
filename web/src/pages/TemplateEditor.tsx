@@ -86,6 +86,9 @@ function toBody(form: TemplateInput, placement: [string, string][]): TemplateInp
       })(),
       dax: spec.dax || undefined,
       memory_reclaim: spec.memory_reclaim || undefined,
+      tailscale: spec.tailscale
+        ? { login_server: spec.tailscale.login_server?.trim() || undefined }
+        : undefined,
       packs: spec.packs?.length ? spec.packs : undefined,
       trusted_folders: spec.access?.no_editor_trust
         ? undefined
@@ -136,6 +139,12 @@ const templateFields: {
   { key: 'dax', label: 'Image files', get: (b) => !!b.spec.dax },
   { key: 'swap', label: 'Swap', get: (b) => b.spec.swap_mib, show: (b) => swapWords(b.spec.swap_mib) },
   { key: 'memory_reclaim', label: 'Idle memory', get: (b) => !!b.spec.memory_reclaim },
+  {
+    key: 'tailscale',
+    label: 'Tailscale',
+    get: (b) => b.spec.tailscale ?? null,
+    show: (b) => (b.spec.tailscale ? 'joins the owner’s tailnet' : 'off'),
+  },
   { key: 'repos', label: 'Repositories', get: (b) => b.spec.repos },
   { key: 'projects', label: 'Projects', get: (b) => b.spec.projects },
   { key: 'access', label: 'What it is given', get: (b) => b.spec.access },
@@ -445,6 +454,28 @@ function Editor({ existing }: { existing?: Template }) {
             extra={<span className="muted">Cloned when the environment is created.</span>}
           >
             <Rows>
+              <Row label="Tailscale" modified={changed('tailscale')}>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={!!spec.tailscale}
+                    onChange={(e) => setSpec({ tailscale: e.target.checked ? {} : undefined })}
+                  />
+                  <span>Join the owner’s tailnet</span>
+                </label>
+                {spec.tailscale && (
+                  <input
+                    aria-label="Login server"
+                    className="mono"
+                    placeholder="Login server (Tailscale’s own)"
+                    value={spec.tailscale.login_server ?? ''}
+                    onChange={(e) => setSpec({ tailscale: { login_server: e.target.value } })}
+                  />
+                )}
+                {hint(
+                  'Before its repositories are cloned, the environment joins the owner’s tailnet as their device, so it reaches their company’s git servers and mirrors. Its start shows the owner a link to sign in to Tailscale at, once. It takes no connection from the tailnet. A login server is for a tailnet run by Headscale or another. Needs an image with Tailscale, as Hangar’s base images have.',
+                )}
+              </Row>
               <Row label="Repositories" modified={changed('repos')}>
                 <div className="tpl-block">
                   {spec.repos.length > 0 && (

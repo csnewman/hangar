@@ -5071,6 +5071,159 @@ impl EnvTab {
             .into_any_element()
     }
 
+    /// A starting environment in place of its editors: each step of its
+    /// start, as the web's start progress shows them, the one on with what
+    /// its worker says, how far through where that can be measured, and
+    /// Tailscale's login link where the start waits at one; and its logs.
+    fn start_view(
+        &self,
+        env: &Environment,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use model::StepState;
+        let steps = model::start_steps(env);
+        let reason = model::start_reason(env);
+        let amount = model::start_amount(env);
+        let sign_in = model::start_sign_in(env).map(str::to_string);
+        let on = steps.iter().any(|s| s.state == StepState::Now);
+        let mut list = v_flex().gap(px(8.));
+        for (i, s) in steps.iter().enumerate() {
+            let circle = div()
+                .size(px(20.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .text_size(px(11.));
+            let circle = match s.state {
+                StepState::Done => circle.bg(p.good).child(
+                    svg()
+                        .path(assets::icon("check"))
+                        .size(px(12.))
+                        .text_color(p.on_accent),
+                ),
+                StepState::Now => circle
+                    .bg(p.accent)
+                    .text_color(p.on_accent)
+                    .child((i + 1).to_string()),
+                StepState::Later => circle
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .text_color(p.muted)
+                    .child((i + 1).to_string()),
+            };
+            let now = s.state == StepState::Now;
+            let mut body = v_flex().flex_1().min_w_0().gap(px(4.)).pt(px(1.)).child(
+                div()
+                    .text_size(px(13.))
+                    .when(now, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .child(s.label),
+            );
+            if now {
+                if let Some(r) = &reason {
+                    body = body.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.muted)
+                            .child(r.clone()),
+                    );
+                }
+                if let Some((f, words)) = &amount {
+                    body = body
+                        .child(
+                            div()
+                                .mt(px(2.))
+                                .h(px(5.))
+                                .w_full()
+                                .rounded(px(3.))
+                                .overflow_hidden()
+                                .bg(p.surface_2)
+                                .child(div().h_full().w(gpui::relative(*f)).bg(p.accent)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(p.muted)
+                                .child(format!("{}% · {words}", (f * 100.).floor())),
+                        );
+                }
+                if let Some(url) = sign_in.clone() {
+                    body = body.child(
+                        v_flex()
+                            .items_start()
+                            .gap(px(6.))
+                            .mt(px(4.))
+                            .child(
+                                primary("start-sign-in", "Sign In to Tailscale", p)
+                                    .debug_selector(|| "start-sign-in".into())
+                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.muted)
+                                    .child("The environment joins your tailnet as your device, and takes no connection from it."),
+                            ),
+                    );
+                }
+            }
+            list = list.child(
+                h_flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .when(s.state == StepState::Later, |d| d.opacity(0.55))
+                    .child(circle)
+                    .child(body),
+            );
+        }
+        // From the top, so a short editor area scrolls it rather than
+        // cutting off its heading.
+        v_flex()
+            .id("start-view")
+            .size_full()
+            .overflow_y_scroll()
+            .items_center()
+            .p(px(24.))
+            .child(
+                v_flex()
+                    .w(px(440.))
+                    .max_w_full()
+                    .gap(px(14.))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("Starting {}", env.name)),
+                            )
+                            .child(button("start-logs", "Show Logs", p).on_click(cx.listener(
+                                |t, _, _, cx| {
+                                    if !t.is_open(Tool::Log) {
+                                        t.toggle(Tool::Log, cx);
+                                    }
+                                },
+                            ))),
+                    )
+                    .when(!on, |d| {
+                        d.child(
+                            div().text_size(px(12.)).text_color(p.muted).child(
+                                reason
+                                    .clone()
+                                    .unwrap_or_else(|| "Waiting for a worker".into()),
+                            ),
+                        )
+                    })
+                    .child(list),
+            )
+    }
+
     fn no_file(&self, p: &Palette) -> impl IntoElement {
         let mut keys = v_flex().gap(px(6.)).items_center();
         for t in [Tool::Project, Tool::Terminal, Tool::Commit, Tool::Git] {
@@ -5682,6 +5835,11 @@ impl EnvTab {
                 self.side(left, top, below, &env, &card, &p, cx)
                     .into_any_element()
             }
+            Part::Editors if matches!(env.phase.as_str(), "pending" | "starting") => v_flex()
+                .size_full()
+                .bg(p.surface)
+                .child(self.start_view(&env, &p, cx))
+                .into_any_element(),
             Part::Editors => v_flex()
                 .size_full()
                 .bg(p.surface)

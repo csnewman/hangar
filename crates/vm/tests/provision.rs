@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hangar_api::{EnvironmentSpec, Repo, Step};
+use hangar_api::{EnvironmentSpec, Repo, Step, Tailscale};
 use hangar_vm::gitout;
-use hangar_vm::provision::{self, AgentKeys, Reporter};
+use hangar_vm::provision::{self, AgentKeys, Reporter, TailscaleState};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[test]
@@ -203,13 +203,16 @@ async fn scripted_guest(socket: PathBuf, script: Script, asked: Arc<Mutex<Vec<Ve
 }
 
 #[derive(Default)]
-struct Steps(Mutex<Vec<(Step, String)>>);
+struct Steps(Mutex<Vec<(Step, String)>>, Mutex<Vec<String>>);
 
 impl Reporter for Steps {
     fn step(&self, step: Step, what: &str) {
         self.0.lock().unwrap().push((step, what.to_string()));
     }
     fn measure(&self, _: i64, _: i64, _: &str) {}
+    fn sign_in(&self, url: &str) {
+        self.1.lock().unwrap().push(url.to_string());
+    }
 }
 
 #[tokio::test]
@@ -338,4 +341,149 @@ async fn a_clone_git_has_gone_quiet_in_fails_saying_so() {
     );
     assert!(said.last().unwrap().contains("nothing from git for 9 min"));
     let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn tailscale_status() {
+    let running = r#"{"BackendState":"Running","AuthURL":"","Self":{"TailscaleIPs":["100.101.102.103","fd7a:115c:a1e0::1"]}}"#;
+    assert_eq!(
+        TailscaleState::parse(running).unwrap(),
+        TailscaleState::Running(vec!["100.101.102.103".into(), "fd7a:115c:a1e0::1".into()])
+    );
+    let login = r#"{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/abc123"}"#;
+    assert_eq!(
+        TailscaleState::parse(login).unwrap(),
+        TailscaleState::NeedsLogin("https://login.tailscale.com/a/abc123".into())
+    );
+    assert_eq!(
+        TailscaleState::parse(r#"{"BackendState":"NeedsMachineAuth"}"#).unwrap(),
+        TailscaleState::NeedsApproval
+    );
+    assert_eq!(
+        TailscaleState::parse(r#"{"BackendState":"Starting"}"#).unwrap(),
+        TailscaleState::Connecting("Starting".into())
+    );
+    assert!(TailscaleState::parse("tailscaled is not running").is_err());
+}
+
+/// A guest whose Tailscale answers status with the reply given, and the
+/// step run against it.
+async fn tailscale_against(
+    name: &str,
+    status: &'static str,
+    has_it: bool,
+) -> (
+    Arc<Mutex<Vec<Vec<String>>>>,
+    Arc<Steps>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let d = PathBuf::from(format!("/tmp/hvm-{}-ts-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let srv = hangar_vm::agent::Server::listen_hybrid(&d.join("v"), 3).unwrap();
+    let asked = Arc::new(Mutex::new(vec![]));
+    let script: Script = vec![
+        ("command -v tailscale", if has_it { 0 } else { 1 }, ""),
+        ("tailscale status --json", 0, status),
+    ];
+    tokio::spawn(scripted_guest(d.join("v_8100"), script, asked.clone()));
+    let sess = srv.accept(Some(Duration::from_secs(5))).await.unwrap();
+    let steps = Arc::new(Steps::default());
+    let r = steps.clone();
+    let run = tokio::spawn(async move {
+        let ts = Tailscale {
+            login_server: "https://hs.example.com".into(),
+        };
+        let log = hangar_vm::log::Log::default();
+        provision::tailscale(&sess, &ts, "Ticket-42", r.as_ref(), &log).await
+    });
+    (asked, steps, run)
+}
+
+#[tokio::test]
+async fn tailscale_signed_in_goes_straight_on() {
+    let (asked, steps, run) = tailscale_against(
+        "up",
+        r#"{"BackendState":"Running","Self":{"TailscaleIPs":["100.64.0.7"]}}"#,
+        true,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let asked = asked.lock().unwrap().clone();
+    let rules = asked
+        .iter()
+        .position(|c| c.join(" ").contains("suppress_prefixlength 0"));
+    let daemon = asked
+        .iter()
+        .position(|c| c == &["systemctl", "start", "tailscaled.service"]);
+    let up = asked
+        .iter()
+        .position(|c| c.join(" ").contains("tailscale up --reset --shields-up"))
+        .expect("tailscale up");
+    assert!(
+        rules < daemon && daemon < Some(up),
+        "rules, then the daemon, then up"
+    );
+    // The device's name and the coordination server reach the script as
+    // arguments, never as script.
+    assert!(asked[up].ends_with(&[
+        "sh".into(),
+        "ticket-42".into(),
+        "https://hs.example.com".into()
+    ]));
+    assert_eq!(steps.1.lock().unwrap().last().map(String::as_str), Some(""));
+}
+
+#[tokio::test]
+async fn tailscale_waits_for_the_owner_to_sign_in_at_the_link() {
+    let (_, steps, run) = tailscale_against(
+        "login",
+        r#"{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/abc123"}"#,
+        true,
+    )
+    .await;
+    let start = std::time::Instant::now();
+    while steps.1.lock().unwrap().is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "waiting for the link"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!run.is_finished(), "it waits for the sign-in");
+    run.abort();
+    assert_eq!(
+        steps.1.lock().unwrap().as_slice(),
+        ["https://login.tailscale.com/a/abc123"]
+    );
+    assert_eq!(
+        steps.0.lock().unwrap().last().cloned(),
+        Some((
+            Step::Tailscale,
+            "waiting for you to sign in to Tailscale".into()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn tailscale_on_an_image_without_it_says_so() {
+    let (asked, _, run) = tailscale_against("none", "", false).await;
+    let e = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(e.to_string().contains("the image has no Tailscale"), "{e}");
+    assert!(
+        !asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.join(" ").contains("tailscale up")),
+        "nothing started"
+    );
 }

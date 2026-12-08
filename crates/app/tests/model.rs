@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use hangar_app::api::{AgentSession, Environment, StartProgress, Task};
-use hangar_app::model::{self, Action, LineKind, Mark, Rank, Tone, Whose};
+use hangar_app::model::{self, Action, LineKind, Mark, Rank, StepState, Tone, Whose};
 use hangar_app::place::{Connection, PlaceConfig, PlaceState};
 
 fn now() -> DateTime<Utc> {
@@ -150,6 +150,7 @@ fn each_state_is_a_card() {
         total: None,
         unit: None,
         rate: None,
+        sign_in: None,
     });
     assert_eq!(
         model::card(&place(), &starting, now()).lines[0].text,
@@ -163,6 +164,7 @@ fn each_state_is_a_card() {
         total: Some(2742),
         unit: Some("objects".into()),
         rate: None,
+        sign_in: None,
     });
     starting.reason = Some("cloning git@github.com:a/b.git: receiving objects".into());
     let c = model::card(&place(), &starting, now());
@@ -180,6 +182,7 @@ fn each_state_is_a_card() {
         total: None,
         unit: None,
         rate: None,
+        sign_in: None,
     });
     starting.reason = Some("syncing the profile".into());
     assert_eq!(model::card(&place(), &starting, now()).lines.len(), 1);
@@ -411,4 +414,93 @@ fn the_list_narrows_to_whose_and_a_search() {
         1,
         "a place stays when not searching"
     );
+}
+
+/// A start's steps as its tab lists them: those done, the one on and those
+/// to come, the tailnet's only where the environment joins one; how far
+/// the step on is through, in words; and Tailscale's login link, which the
+/// card offers.
+#[test]
+fn a_start_in_steps() {
+    let mut e = env("web-3", "starting");
+    let states = |e: &Environment| -> Vec<(&'static str, StepState)> {
+        model::start_steps(e)
+            .into_iter()
+            .map(|s| (s.label, s.state))
+            .collect()
+    };
+    // Before a worker has it, every step is to come.
+    assert!(states(&e).iter().all(|(_, s)| *s == StepState::Later));
+    assert!(!states(&e).iter().any(|(l, _)| *l == "Join tailnet"));
+
+    e.tailscale = Some(Default::default());
+    e.reason = Some("waiting for you to sign in to Tailscale".into());
+    e.progress = Some(StartProgress {
+        step: "tailscale".into(),
+        done: None,
+        total: None,
+        unit: None,
+        rate: None,
+        sign_in: Some("https://login.tailscale.com/a/abc".into()),
+    });
+    let s = states(&e);
+    assert_eq!(s.len(), 9);
+    assert_eq!(s[7], ("Join tailnet", StepState::Now));
+    assert!(s[..7].iter().all(|(_, s)| *s == StepState::Done));
+    assert_eq!(s[8], ("Set up workspace", StepState::Later));
+    assert_eq!(
+        model::start_reason(&e).as_deref(),
+        Some("Waiting for you to sign in to Tailscale")
+    );
+    assert_eq!(model::start_amount(&e), None, "nothing to measure");
+    let c = model::card(&place(), &e, now());
+    assert_eq!(c.action, Some(Action::SignIn));
+    assert_eq!(
+        c.sign_in.as_deref(),
+        Some("https://login.tailscale.com/a/abc")
+    );
+    assert_eq!(c.lines[0].text, "Joining the tailnet");
+
+    // A download: its bytes, its rate and the time left.
+    let mut d = env("docs-2", "starting");
+    d.progress = Some(StartProgress {
+        step: "download".into(),
+        done: Some(870_000_000),
+        total: Some(1_400_000_000),
+        unit: Some("bytes".into()),
+        rate: Some(12_500_000.),
+        sign_in: None,
+    });
+    let (f, words) = model::start_amount(&d).unwrap();
+    assert!((f - 0.621).abs() < 0.001);
+    assert_eq!(words, "870 MB of 1.4 GB · 12.5 MB/s · 42 s left");
+    let c = model::card(&place(), &d, now());
+    assert_eq!((c.action, c.progress.is_some()), (None, true));
+
+    // A clone: its objects, with their thousands apart.
+    d.progress = Some(StartProgress {
+        step: "workspace".into(),
+        done: Some(1234),
+        total: Some(2742),
+        unit: Some("objects".into()),
+        rate: Some(200.),
+        sign_in: None,
+    });
+    assert_eq!(
+        model::start_amount(&d).unwrap().1,
+        "1,234 of 2,742 objects · 8 s left"
+    );
+
+    // A resume's boot is resuming.
+    let mut r = env("api-7", "starting");
+    r.reason = Some("resuming".into());
+    r.progress = Some(StartProgress {
+        step: "boot".into(),
+        done: None,
+        total: None,
+        unit: None,
+        rate: None,
+        sign_in: None,
+    });
+    assert!(states(&r).contains(&("Resume", StepState::Now)));
 }

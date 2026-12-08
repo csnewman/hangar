@@ -2474,6 +2474,20 @@ a.reason {
   color: var(--accent-hover);
 }
 
+/* Tailscale's login link, which the start waits at. */
+.start-sign-in {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 12px;
+  font-size: 13px;
+}
+
+.start-sign-in .btn svg {
+  margin-left: 6px;
+}
+
 .start-bar,
 .start-line-bar {
   overflow: hidden;

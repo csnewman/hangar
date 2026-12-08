@@ -457,6 +457,11 @@ impl Shell {
             Action::Answer | Action::Review | Action::Details => {
                 self.open(&card.place, &card.env, window, cx)
             }
+            Action::SignIn => {
+                if let Some(url) = &card.sign_in {
+                    cx.open_url(url);
+                }
+            }
             a => self
                 .places
                 .update(cx, |p, cx| p.act(&card.place, &card.env, a, cx)),
@@ -2073,6 +2078,18 @@ impl Shell {
                     .text_color(p.muted)
                     .child(l.text.clone()),
             });
+        }
+        if let Some(f) = c.progress {
+            body = body.child(
+                div()
+                    .mt(px(4.))
+                    .h(px(5.))
+                    .w_full()
+                    .rounded(px(3.))
+                    .overflow_hidden()
+                    .bg(p.surface_2)
+                    .child(div().h_full().w(gpui::relative(f)).bg(p.accent)),
+            );
         }
         let (place, env) = (c.place.clone(), c.env.clone());
         let card_for_action = c.clone();

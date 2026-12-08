@@ -2843,6 +2843,14 @@ components:
           type: boolean
           description: >-
             Experimental: it hands back the memory its programs leave idle, swapping it out, and the cache nothing has touched for a while, so its worker gets that memory back; a program left idle is then slow to answer when next used. Off unless asked for.
+        tailscale:
+          type: object
+          description: >-
+            It joins its owner's tailnet as their device before its workspace
+            is set up, its start showing the owner a link to sign in at;
+            login_server is the coordination server, absent Tailscale's own.
+          properties:
+            login_server: { type: string }
         access: { $ref: "#/components/schemas/Access" }
         placement:
           type: object
@@ -2854,7 +2862,7 @@ components:
           description: >-
             The settings it has that its template has since changed, which a
             reset to the template gives it: image, cpus, memory, display, gpu,
-            dax, swap, memory_reclaim, repos, projects, access,
+            dax, swap, memory_reclaim, tailscale, repos, projects, access,
             trusted_folders, web_names, packs, placement, name. More may come.
           items: { type: string }
         image:
@@ -2908,9 +2916,12 @@ components:
       type: object
       description: >-
         How far a start has got: its step -- download, unpack, disks, boot,
-        network, profile, workspace, in that order, more may come -- and, where the
-        step can be measured, done of total in unit (bytes or objects), at
-        rate a second lately.
+        network, profile, tailscale, workspace, in that order, more may come
+        -- and, where the step can be measured, done of total in unit (bytes
+        or objects), at rate a second lately. sign_in, given to the owner
+        alone, is where they sign in for the start to go on: Tailscale's
+        login link, which makes the environment the device of whoever
+        follows it.
       required: [step]
       properties:
         step: { type: string }
@@ -2918,6 +2929,7 @@ components:
         total: { type: integer, format: int64 }
         unit: { type: string }
         rate: { type: number }
+        sign_in: { type: string }
 
     Task:
       type: object
@@ -3657,6 +3669,22 @@ components:
             which its page links to: each is reached on
             <name>-env<short> after Hangar's host.
           items: { type: string }
+        tailscale:
+          type: object
+          additionalProperties: false
+          description: >-
+            The environment joins its owner's tailnet before its workspace is
+            set up, as a device of theirs, so its clones and programs reach
+            what only the tailnet reaches: its start shows the owner a link
+            to sign in to Tailscale at, once, and it reaches out to the
+            tailnet, taking no connection from it. Needs an image with
+            Tailscale, as Hangar's base images have.
+          properties:
+            login_server:
+              type: string
+              description: >-
+                The coordination server's URL, for a tailnet run by Headscale
+                or another; absent is Tailscale's own.
         placement:
           type: object
           description: >-

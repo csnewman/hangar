@@ -212,7 +212,15 @@ async fn views(tx: &mut Tx, p: Option<&Principal>, only: Only) -> StoreResult<Ve
             stats = Some(s);
         }
         let progress = match (&row.progress, row.phase.as_str()) {
-            (Some(p), "starting") => Some(decode("progress", row.id, p)?),
+            (Some(v), "starting") => {
+                let mut progress: Progress = decode("progress", row.id, v)?;
+                // Whoever follows Tailscale's login link makes the
+                // environment their device, an admin looking on included.
+                if p.is_none_or(|p| p.user_id != row.owner_id) {
+                    progress.sign_in.clear();
+                }
+                Some(progress)
+            }
             _ => None,
         };
         let image_update: Option<ImageUpdate> = row
@@ -311,6 +319,7 @@ fn template_changes(e: &View, t: &TemplateSpec) -> Vec<&'static str> {
         (s.dax != want.dax, "dax"),
         (s.swap_mib != want.swap_mib, "swap"),
         (s.memory_reclaim != want.memory_reclaim, "memory_reclaim"),
+        (s.tailscale != want.tailscale, "tailscale"),
         (s.repos != want.repos, "repos"),
         (s.project_folders() != want.project_folders(), "projects"),
         (s.access != want.access, "access"),

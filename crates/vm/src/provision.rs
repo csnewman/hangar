@@ -6,7 +6,9 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use hangar_api::{CodeWorkspace, CodeWorkspaceFolder, EnvironmentSpec, Spec, Step, WORKSPACE_FILE};
+use hangar_api::{
+    CodeWorkspace, CodeWorkspaceFolder, EnvironmentSpec, Spec, Step, Tailscale, WORKSPACE_FILE,
+};
 
 use crate::agent::Session;
 use crate::err;
@@ -59,12 +61,47 @@ const READ_FROM: &str = "n=$(wc -c < \"$2\") && [ \"$n\" -ge \"$1\" ] && echo \"
 /// How long a boot waits for the owner's profile.
 const PROFILE_WAIT: Duration = Duration::from_secs(120);
 
+/// How long a start waits for its owner to sign in to Tailscale, or for
+/// the tailnet's admin to approve the environment.
+pub const TAILSCALE_WAIT: Duration = Duration::from_secs(3600);
+
+/// How often a start asks Tailscale how it is getting on.
+const TAILSCALE_POLL: Duration = Duration::from_secs(2);
+
+/// Where `tailscale up` writes in the guest, for a start that fails to say
+/// why.
+const TAILSCALE_LOG: &str = "/run/hangar-tailscale-up.log";
+
+/// Puts the guest's own networks ahead of the tailnet's routes. Tailscale
+/// looks its routes up in a table of its own (priority 5270), before the
+/// main one, so a subnet router advertising a range the guest is attached
+/// to -- its LAN, where it reaches its worker; Docker's bridges -- would
+/// otherwise take that traffic into the tailnet. The main table is asked
+/// first for any route but its default one, which is left to the tailnet's
+/// routes and then to the default again.
+const TAILSCALE_RULES: &str = "for v in -4 -6; do \
+     ip $v rule show priority 5200 | grep -q . || \
+     ip $v rule add priority 5200 lookup main suppress_prefixlength 0 || exit 1; \
+ done";
+
+/// Brings Tailscale up in the background, as a device named $1, signed in
+/// to the coordination server $2 (empty: Tailscale's): taking no
+/// connection from the tailnet (--shields-up), with the routes its subnet
+/// routers advertise and its DNS, and with dev able to run `tailscale`.
+/// It waits there for a login, which the host reads from the status.
+const TAILSCALE_UP: &str = "set -- --hostname=\"$1\" ${2:+--login-server=\"$2\"}; \
+ id -u dev >/dev/null 2>&1 && set -- \"$@\" --operator=dev; \
+ setsid -f tailscale up --reset --shields-up --accept-routes --accept-dns \"$@\" \
+     > /run/hangar-tailscale-up.log 2>&1 < /dev/null";
+
 /// Told what a start is doing.
 pub trait Reporter: Send + Sync {
     /// The step it is on, and what it is doing in it.
     fn step(&self, step: Step, what: &str);
     /// How much of a step that can be measured is done.
     fn measure(&self, done: i64, total: i64, unit: &str);
+    /// Where the owner signs in for the step to go on; empty for nowhere.
+    fn sign_in(&self, _url: &str) {}
 }
 
 /// The last line of the first text with any, or "no output".
@@ -230,6 +267,157 @@ pub async fn wait_profile(sess: &Session, r: &dyn Reporter, log: &Log) {
         "the profile did not reach the guest; starting without it",
         &[("waited", &format!("{PROFILE_WAIT:?}"))],
     );
+}
+
+/// Where a guest's Tailscale stands, from `tailscale status --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TailscaleState {
+    /// Up: its addresses on the tailnet.
+    Running(Vec<String>),
+    /// Waiting for someone to sign in at the link; none until the
+    /// coordination server has given one.
+    NeedsLogin(String),
+    /// Signed in, and waiting for the tailnet's admin to approve it.
+    NeedsApproval,
+    /// On its way: starting, or a state this side does not know.
+    Connecting(String),
+}
+
+impl TailscaleState {
+    pub fn parse(status: &str) -> io::Result<TailscaleState> {
+        let v: serde_json::Value = serde_json::from_str(status)
+            .map_err(|e| err(format!("reading Tailscale's status: {e}")))?;
+        let state = v["BackendState"].as_str().unwrap_or_default();
+        Ok(match state {
+            "Running" => TailscaleState::Running(
+                v["Self"]["TailscaleIPs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a.as_str().map(str::to_string))
+                    .collect(),
+            ),
+            "NeedsLogin" => {
+                TailscaleState::NeedsLogin(v["AuthURL"].as_str().unwrap_or_default().to_string())
+            }
+            "NeedsMachineAuth" => TailscaleState::NeedsApproval,
+            other => TailscaleState::Connecting(other.to_string()),
+        })
+    }
+}
+
+/// Joins the owner's tailnet before the workspace is set up, so its clones
+/// reach what only the tailnet reaches: Tailscale started, the guest's own
+/// networks kept off the tailnet's routes, and the start waiting, showing
+/// the owner the link to sign in at, until it is up. Signed in once, the
+/// guest keeps its device across restarts and resumes, and is up at once.
+pub async fn tailscale(
+    sess: &Session,
+    ts: &Tailscale,
+    name: &str,
+    r: &dyn Reporter,
+    log: &Log,
+) -> io::Result<()> {
+    let t30 = Duration::from_secs(30);
+    r.step(Step::Tailscale, "starting Tailscale");
+    if !done(
+        sess,
+        &["sh", "-c", "command -v tailscale && command -v tailscaled"],
+    )
+    .await
+    {
+        return Err(err(
+            "the image has no Tailscale: start it from one of Hangar's base images, or install tailscale in its own",
+        ));
+    }
+    run(
+        sess,
+        t30,
+        "keeping the guest's networks off the tailnet's routes",
+        &["sh", "-c", TAILSCALE_RULES],
+    )
+    .await?;
+    run(
+        sess,
+        Duration::from_secs(60),
+        "starting tailscaled",
+        &["systemctl", "start", "tailscaled.service"],
+    )
+    .await?;
+    let name = name.to_lowercase();
+    run(
+        sess,
+        t30,
+        "bringing Tailscale up",
+        &["sh", "-c", TAILSCALE_UP, "sh", &name, &ts.login_server],
+    )
+    .await?;
+
+    let start = tokio::time::Instant::now();
+    let mut was: Option<TailscaleState> = None;
+    loop {
+        let out = sess
+            .exec(t30, &["tailscale", "status", "--json"])
+            .await
+            .map_err(|e| err(format!("asking Tailscale how it stands: {e}")))?;
+        let state = TailscaleState::parse(&out.stdout)?;
+        if was.as_ref() != Some(&state) {
+            // The link is not logged: whoever follows it signs the
+            // environment in as themselves.
+            let s = match &state {
+                TailscaleState::Running(_) => "running",
+                TailscaleState::NeedsLogin(_) => "waiting for a sign-in",
+                TailscaleState::NeedsApproval => "waiting for approval",
+                TailscaleState::Connecting(s) => s,
+            };
+            log.info("tailscale", &[("state", &s)]);
+        }
+        match &state {
+            TailscaleState::Running(ips) => {
+                log.info("on the tailnet", &[("addresses", &ips.join(" "))]);
+                r.sign_in("");
+                return Ok(());
+            }
+            TailscaleState::NeedsLogin(url) if !url.is_empty() => {
+                r.step(Step::Tailscale, "waiting for you to sign in to Tailscale");
+                r.sign_in(url);
+            }
+            TailscaleState::NeedsApproval => {
+                r.step(
+                    Step::Tailscale,
+                    "waiting for the tailnet's admin to approve this environment",
+                );
+                r.sign_in("");
+            }
+            _ => r.step(Step::Tailscale, "connecting to Tailscale"),
+        }
+        was = Some(state);
+        if start.elapsed() >= TAILSCALE_WAIT {
+            let said = sess
+                .exec(Duration::from_secs(10), &["tail", "-n", "1", TAILSCALE_LOG])
+                .await
+                .map(|o| o.stdout.trim().to_string())
+                .unwrap_or_default();
+            let why = match &was {
+                Some(TailscaleState::NeedsApproval) => {
+                    "the tailnet's admin did not approve the environment within an hour".to_string()
+                }
+                Some(TailscaleState::NeedsLogin(_)) => {
+                    "nobody signed in to Tailscale within an hour".to_string()
+                }
+                _ => "Tailscale did not come up within an hour".to_string(),
+            };
+            let said = if said.is_empty() {
+                String::new()
+            } else {
+                format!(" (tailscale up said: {said})")
+            };
+            return Err(err(format!(
+                "{why}{said}; start the environment again to try again"
+            )));
+        }
+        tokio::time::sleep(TAILSCALE_POLL).await;
+    }
 }
 
 /// The keys the owner's SSH agent in the guest offers, as a clone over SSH

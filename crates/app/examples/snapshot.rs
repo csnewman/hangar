@@ -55,7 +55,10 @@
 //! SNAPSHOT_STEPS="click X,Y; scroll X,Y,DY; press KEYS; type TEXT; wait S"
 //! runs steps in turn after the clicks: a click, the wheel turned DY
 //! pixels down over a point, keys pressed, text typed, a wait;
-//! SNAPSHOT_HOLD=seconds waits before the picture is taken.
+//! SNAPSHOT_HOLD=seconds waits before the picture is taken;
+//! SNAPSHOT_ENVS=JSON shows these environments (the client API's) in a
+//! place of their own and no other, offline: nothing reaches a server and
+//! nothing is kept.
 
 use std::time::Duration;
 
@@ -120,7 +123,24 @@ fn main() {
                     *v = serde_json::from_value(all).expect("SNAPSHOT_PREFS are settings");
                 });
             }
-            let places = places::from_env(cx);
+            let places = match std::env::var("SNAPSHOT_ENVS") {
+                Ok(json) => {
+                    let envs: Vec<hangar_app::api::Environment> = serde_json::from_str(&json)
+                        .expect("SNAPSHOT_ENVS is a list of environments");
+                    let tokens = std::sync::Arc::new(hangar_app::store::MemoryTokens::default());
+                    let p = cx.new(|cx| places::Places::offline(tokens, cx));
+                    p.update(cx, |p, cx| {
+                        let id = p
+                            .add_server("https://hangar.example.com", "hgr_snapshot", cx)
+                            .expect("a place");
+                        use hangar_app::place::{Connection, Update};
+                        p.apply(&id, Update::Connection(Connection::Online), cx);
+                        p.apply(&id, Update::Snapshot(envs), cx);
+                    });
+                    p
+                }
+                Err(_) => places::from_env(cx),
+            };
             if let Ok(json) = std::env::var("SNAPSHOT_PLACE") {
                 match serde_json::from_str::<hangar_app::place::PlaceConfig>(&json) {
                     Ok(config) => places.update(cx, |p, cx| p.add_for_run(config, cx)),

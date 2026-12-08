@@ -72,6 +72,8 @@ pub enum Action {
     /// Back to its template's settings.
     Reset,
     Delete,
+    /// Opens Tailscale's login link, where its start waits.
+    SignIn,
 }
 
 /// The command that reaches an environment through its server's SSH
@@ -102,6 +104,7 @@ impl Action {
             Action::Stop => "Stop",
             Action::Reset => "Reset to Template",
             Action::Delete => "Delete",
+            Action::SignIn => "Sign In",
         }
     }
 }
@@ -179,6 +182,10 @@ pub struct Card {
     pub mine: bool,
     /// The template it was made from.
     pub template: String,
+    /// How far a start's step is through, where it can be measured.
+    pub progress: Option<f32>,
+    /// Where its start waits for the owner to sign in.
+    pub sign_in: Option<String>,
 }
 
 /// The session that says most about an environment: the most urgent, then
@@ -235,9 +242,135 @@ fn start_step(step: &str) -> &str {
         "boot" => "Booting",
         "network" => "Waiting for the network",
         "profile" => "Syncing profile",
+        "tailscale" => "Joining the tailnet",
         "workspace" => "Setting up the workspace",
         _ => "Starting",
     }
+}
+
+/// The steps of a start, in the order they happen, as the web's start
+/// progress names them.
+const START_STEPS: [(&str, &str); 9] = [
+    ("download", "Download image"),
+    ("unpack", "Unpack image"),
+    ("snapshot", "Copy disk for rollback"),
+    ("disks", "Prepare disks"),
+    ("boot", "Boot"),
+    ("network", "Connect network"),
+    ("profile", "Sync profile"),
+    ("tailscale", "Join tailnet"),
+    ("workspace", "Set up workspace"),
+];
+
+/// Where a start has got to with one of its steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepState {
+    Done,
+    Now,
+    Later,
+}
+
+/// One step of a start, as its environment's tab lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartStep {
+    pub label: &'static str,
+    pub state: StepState,
+}
+
+/// The steps a start goes through and where it is in them: joining a
+/// tailnet only where the environment asks to; a resume's boot is
+/// resuming. Before a worker has it, every step is still to come.
+pub fn start_steps(e: &Environment) -> Vec<StartStep> {
+    let on = e.progress.as_ref().map(|p| p.step.as_str());
+    let resuming = e
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with("resuming"));
+    let shown: Vec<(&str, &'static str)> = START_STEPS
+        .into_iter()
+        .filter(|(s, _)| *s != "tailscale" || e.tailscale.is_some())
+        .map(|(s, l)| (s, if s == "boot" && resuming { "Resume" } else { l }))
+        .collect();
+    let now = on.and_then(|on| shown.iter().position(|(s, _)| *s == on));
+    shown
+        .iter()
+        .enumerate()
+        .map(|(i, (_, label))| StartStep {
+            label,
+            state: match now {
+                Some(n) if i < n => StepState::Done,
+                Some(n) if i == n => StepState::Now,
+                _ => StepState::Later,
+            },
+        })
+        .collect()
+}
+
+/// What a start's step is doing, as its worker says it, from a capital:
+/// "Cloning git@github.com:a/b.git: receiving objects".
+pub fn start_reason(e: &Environment) -> Option<String> {
+    let r = e.reason.as_deref().unwrap_or_default().trim();
+    let mut c = r.chars();
+    let first = c.next()?;
+    Some(first.to_uppercase().chain(c).collect())
+}
+
+/// How far a start's step is through, where it can be measured: the
+/// fraction done, and in words, "1.2 GB of 2.7 GB · 12 MB/s · 2 min left"
+/// or "1,234 of 2,742 objects".
+pub fn start_amount(e: &Environment) -> Option<(f32, String)> {
+    let p = e.progress.as_ref()?;
+    let (done, total) = (p.done.unwrap_or(0).max(0), p.total.filter(|t| *t > 0)?);
+    let f = (done as f64 / total as f64).min(1.);
+    let bytes = p.unit.as_deref() == Some("bytes");
+    let mut words = if bytes {
+        format!(
+            "{} of {}",
+            crate::docker::bytes(done as f64),
+            crate::docker::bytes(total as f64)
+        )
+    } else {
+        format!("{} of {} objects", grouped(done), grouped(total))
+    };
+    if let Some(rate) = p.rate.filter(|r| *r > 0.) {
+        if bytes {
+            words.push_str(&format!(" · {}/s", crate::docker::bytes(rate)));
+        }
+        let left = (total - done).max(0) as f64 / rate;
+        words.push_str(&format!(" · {}", time_left(left)));
+    }
+    Some((f as f32, words))
+}
+
+/// A count with its thousands apart: 2,742.
+fn grouped(n: i64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn time_left(seconds: f64) -> String {
+    if seconds < 60. {
+        format!("{} s left", seconds.round().max(1.))
+    } else if seconds < 3600. {
+        format!("{} min left", (seconds / 60.).round())
+    } else {
+        format!("{} h left", (seconds / 3600.).round())
+    }
+}
+
+/// Where the owner signs in for a start to go on: Tailscale's login link.
+pub fn start_sign_in(e: &Environment) -> Option<&str> {
+    e.progress
+        .as_ref()
+        .and_then(|p| p.sign_in.as_deref())
+        .filter(|u| !u.is_empty())
 }
 
 /// What a start's step is doing, as its worker says, with how much of it is
@@ -418,7 +551,7 @@ pub fn card(place: &PlaceConfig, e: &Environment, now: DateTime<Utc>) -> Card {
                 tone: Tone::Busy,
                 status: "Starting".into(),
                 summary: format!("Starting: {}", lower_first(step)),
-                action: None,
+                action: start_sign_in(e).map(|_| Action::SignIn),
             }
         }
         ("suspended", _) => {
@@ -473,6 +606,7 @@ pub fn card(place: &PlaceConfig, e: &Environment, now: DateTime<Utc>) -> Card {
     if e.worker_online == Some(false) && e.phase == "running" {
         lines.push(line("Worker not responding", LineKind::Muted));
     }
+    let starting = matches!(e.phase.as_str(), "pending" | "starting");
     Card {
         place: place.id.clone(),
         place_name: place.name.clone(),
@@ -500,6 +634,10 @@ pub fn card(place: &PlaceConfig, e: &Environment, now: DateTime<Utc>) -> Card {
         owner: e.owner.clone(),
         mine: true,
         template: e.template.clone(),
+        progress: starting.then(|| start_amount(e).map(|(f, _)| f)).flatten(),
+        sign_in: starting
+            .then(|| start_sign_in(e).map(str::to_string))
+            .flatten(),
     }
 }
 

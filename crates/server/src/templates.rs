@@ -749,6 +749,19 @@ pub fn validate(mut t: TemplateSpec) -> fail::Result<TemplateSpec> {
     if !matches!(s.gpu, Gpu::None | Gpu::Virtual | Gpu::Passthrough) {
         return fail::invalid("gpu must be none, virtual or passthrough");
     }
+    if let Some(ts) = &mut s.tailscale {
+        ts.login_server = ts.login_server.trim().trim_end_matches('/').to_string();
+        let url = &ts.login_server;
+        let host = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
+        if !url.is_empty() && host.is_none_or(|h| h.is_empty() || h.contains(char::is_whitespace)) {
+            return fail::invalid(format!(
+                "Tailscale's login server must be an http or https URL, such as https://headscale.example.com; got {url:?}"
+            ));
+        }
+    }
     t.name_pattern = t.name_pattern.trim().to_string();
     t.name_hint = t.name_hint.trim().to_string();
     if !t.name_pattern.is_empty() {

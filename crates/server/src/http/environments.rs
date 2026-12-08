@@ -85,6 +85,9 @@ fn progress_json(p: &Progress) -> Value {
             out["rate"] = json!(p.rate);
         }
     }
+    if !p.sign_in.is_empty() {
+        out["sign_in"] = json!(p.sign_in);
+    }
     out
 }
 
@@ -209,6 +212,9 @@ fn client_json(v: &View) -> Value {
         o.insert("swap_mib".into(), json!(m));
     }
     some_if(o, "memory_reclaim", s.memory_reclaim, true);
+    if let Some(ts) = &s.tailscale {
+        o.insert("tailscale".into(), json!(ts));
+    }
     if s.access != hangar_api::Access::default() {
         o.insert("access".into(), json!(s.access));
     }

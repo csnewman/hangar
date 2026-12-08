@@ -73,6 +73,7 @@ fn setting(name: &str) -> &str {
         "gpu" => "GPU",
         "dax" => "image mapping",
         "memory_reclaim" => "idle memory",
+        "tailscale" => "Tailscale",
         "repos" => "repositories",
         "trusted_folders" => "trusted folders",
         "web_names" => "web server names",

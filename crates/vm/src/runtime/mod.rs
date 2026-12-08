@@ -1106,6 +1106,22 @@ impl Reporter for Machine {
     fn measure(&self, done: i64, total: i64, unit: &str) {
         self.measure_to(done, total, unit);
     }
+
+    fn sign_in(&self, url: &str) {
+        let changed = {
+            let mut st = self.st.lock().unwrap();
+            match st.progress.as_mut() {
+                Some(p) if p.sign_in != url => {
+                    p.sign_in = url.to_string();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.notify();
+        }
+    }
 }
 
 impl Machine {
@@ -1154,6 +1170,7 @@ impl Machine {
                     total: 0,
                     unit: String::new(),
                     rate: 0.0,
+                    sign_in: String::new(),
                 });
                 st.measured = None;
                 st.measured_done = 0;
@@ -1643,7 +1660,8 @@ impl Machine {
     }
 
     /// What a booted machine waits for before it is running: the Code tab's
-    /// trust, the network, the profile, and the template applied.
+    /// trust, the network, the profile, the tailnet where it joins one, and
+    /// the template applied.
     async fn set_up(
         &self,
         inst: &Instance,
@@ -1667,6 +1685,9 @@ impl Machine {
             }
             provision::wait_network(sess, self).await?;
             provision::wait_profile(sess, self, &self.log).await;
+            if let Some(ts) = &spec.spec.tailscale {
+                provision::tailscale(sess, ts, &spec.name, self, &self.log).await?;
+            }
             provision::provision(sess, &self.dir, spec, self, &self.log).await
         };
         tokio::select! {

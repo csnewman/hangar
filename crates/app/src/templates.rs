@@ -58,6 +58,9 @@ struct Draft {
     pattern: Entity<InputState>,
     hint: Entity<InputState>,
     placement: Entity<InputState>,
+    /// Tailscale's coordination server, for a tailnet run by Headscale or
+    /// another.
+    login_server: Entity<InputState>,
     repos: Vec<RepoDraft>,
     /// Each pack listed, and the copy pinned.
     packs: Vec<(String, Option<String>)>,
@@ -67,6 +70,8 @@ struct Draft {
     gpu: String,
     dax: bool,
     reclaim: bool,
+    /// Joins the owner's tailnet.
+    tailscale: bool,
     /// no_self_attached, no_sensitive_files, no_ssh_keys, no_registry,
     /// no_editor_trust.
     access: [bool; 5],
@@ -187,6 +192,15 @@ impl Draft {
                 window,
                 cx,
             ),
+            login_server: input(
+                &spec
+                    .and_then(|sp| sp.tailscale.as_ref())
+                    .and_then(|ts| ts.login_server.clone())
+                    .unwrap_or_default(),
+                "Tailscale's own",
+                window,
+                cx,
+            ),
             pattern: input(
                 &t.and_then(|t| t.name_pattern.clone()).unwrap_or_default(),
                 "any name, or a pattern such as (?P<ticket>[A-Z]+-[0-9]+)",
@@ -232,6 +246,7 @@ impl Draft {
             gpu: spec.map_or("none".into(), |sp| sp.gpu.to_string()),
             dax: spec.and_then(|sp| sp.dax).unwrap_or(false),
             reclaim: spec.and_then(|sp| sp.memory_reclaim).unwrap_or(false),
+            tailscale: spec.is_some_and(|sp| sp.tailscale.is_some()),
             access: [
                 access.no_self_attached.unwrap_or(false),
                 access.no_sensitive_files.unwrap_or(false),
@@ -291,6 +306,14 @@ impl Draft {
         });
         if let Some(g) = number(&self.swap_gib) {
             spec["swap_mib"] = ((g * 1024.) as i64).into();
+        }
+        if self.tailscale {
+            let server = text(&self.login_server, cx);
+            spec["tailscale"] = if server.is_empty() {
+                json!({})
+            } else {
+                json!({ "login_server": server })
+            };
         }
         let mut out = json!({
             "name": text(&self.name, cx),
@@ -780,6 +803,28 @@ impl TemplatesView {
             "Cloned when an environment is made. Paths and branches may use {name}, {owner}, {short_id}, {template} and the name pattern's groups.",
             p,
         ));
+        f = f
+            .child(
+                field("Tailscale", p).child(
+                    Checkbox::new("template-tailscale")
+                        .label("Join the owner's tailnet")
+                        .checked(d.tailscale)
+                        .on_click(cx.listener(|v, b: &bool, _, cx| {
+                            let b = *b;
+                            v.edit(cx, |d| d.tailscale = b)
+                        })),
+                ),
+            )
+            .when(d.tailscale, |f| {
+                f.child(
+                    field("Login server", p)
+                        .child(div().flex_1().child(Input::new(&d.login_server).small())),
+                )
+            })
+            .child(note(
+                "Before its repositories are cloned, the environment joins the owner's tailnet as their device, reaching their company's git servers and mirrors. Its start shows the owner a link to sign in to Tailscale at, once. It takes no connection from the tailnet. Needs an image with Tailscale, as Hangar's base images have.",
+                p,
+            ));
         for (i, r) in d.repos.iter().enumerate() {
             f = f.child(
                 v_flex()

@@ -317,7 +317,7 @@ function LaunchRow({ env, open, owner, phone }: { env: Environment; open: boolea
           <PhaseDot phase={env.phase} workerOnline={env.worker_online} />
           <strong>{env.phase.charAt(0).toUpperCase() + env.phase.slice(1)}</strong>
           {env.phase === 'starting' ? (
-            <StartLine env={env} />
+            <StartLine env={env} signIn />
           ) : running ? (
             env.worker && <span>on {env.worker}</span>
           ) : (

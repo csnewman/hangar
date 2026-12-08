@@ -111,6 +111,9 @@ pub fn spec_json(s: &Spec) -> Value {
     if s.memory_reclaim {
         o.insert("memory_reclaim".into(), json!(true));
     }
+    if let Some(ts) = &s.tailscale {
+        o.insert("tailscale".into(), tailscale_json(ts));
+    }
     if !s.trusted_folders.is_empty() {
         o.insert("trusted_folders".into(), json!(s.trusted_folders));
     }
@@ -130,6 +133,14 @@ pub fn spec_json(s: &Spec) -> Value {
             })
             .collect();
         o.insert("packs".into(), json!(packs));
+    }
+    out
+}
+
+fn tailscale_json(ts: &hangar_api::Tailscale) -> Value {
+    let mut out = json!({});
+    if !ts.login_server.is_empty() {
+        out["login_server"] = json!(ts.login_server);
     }
     out
 }
@@ -471,6 +482,9 @@ async fn client_templates(
             }
             if sp.memory_reclaim {
                 t["memory_reclaim"] = json!(true);
+            }
+            if let Some(ts) = &sp.tailscale {
+                t["tailscale"] = tailscale_json(ts);
             }
             if !sp.projects.is_empty() {
                 t["projects"] = json!(sp.projects);

@@ -1,0 +1,12 @@
+# Tailscale's own apt repository, for environments that join a tailnet.
+#
+# Used twice, as Docker's is: as a SandboxTree so apt can see it while the
+# image is built, and as an ExtraTree so it ships in the image and `apt
+# upgrade` inside an environment keeps tailscale current.
+#
+# Suites tracks Release= in images/ubuntu-26.04/distribution.conf.
+Types: deb
+URIs: https://pkgs.tailscale.com/stable/ubuntu
+Suites: resolute
+Components: main
+Signed-By: /etc/apt/keyrings/tailscale.gpg

@@ -26,3 +26,8 @@ enable NetworkManager.service
 # is reached at once, network or not. Nothing else in the boot waits on it.
 enable systemd-networkd-wait-online.service
 enable NetworkManager-wait-online.service
+
+# tailscaled runs only in an environment that joins a tailnet, which the
+# worker starts it for; left on, it would run, and report to Tailscale, in
+# every environment of a base that has it.
+disable tailscaled.service

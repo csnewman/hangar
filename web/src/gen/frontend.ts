@@ -1706,7 +1706,7 @@ export interface components {
          * @description A setting an environment takes from its template.
          * @enum {string}
          */
-        TemplateSetting: "image" | "cpus" | "memory" | "display" | "gpu" | "dax" | "swap" | "memory_reclaim" | "repos" | "projects" | "access" | "trusted_folders" | "web_names" | "packs" | "placement" | "name";
+        TemplateSetting: "image" | "cpus" | "memory" | "display" | "gpu" | "dax" | "swap" | "memory_reclaim" | "tailscale" | "repos" | "projects" | "access" | "trusted_folders" | "web_names" | "packs" | "placement" | "name";
         /**
          * @description combined is the others as one, each line marked with the log it is from, in the order the worker saw them written; console is the guest's serial console, kernel and systemd; worker what the worker logged about the environment; monitor the virtual machine's monitor's; gpu the virtual GPU's backend.
          * @enum {string}
@@ -1821,6 +1821,11 @@ export interface components {
             memory_reclaim?: boolean;
             /** @description Names of the environment's own web servers, such as dashboard, which its page links to: each is reached on <name>-env<short> after Hangar's host. */
             web_names?: string[];
+            /** @description The environment joins its owner's tailnet before its workspace is set up, as a device of theirs, so its clones and programs reach what only the tailnet reaches: its start shows the owner a link to sign in to Tailscale at, once, and it reaches out to the tailnet, taking no connection from it. Needs an image with Tailscale, as Hangar's base images have. */
+            tailscale?: {
+                /** @description The coordination server's URL, for a tailnet run by Headscale or another; absent is Tailscale's own. */
+                login_server?: string;
+            };
             /** @description Worker labels the environment requires: it runs only on a worker with every one of these labels, with these values. */
             placement: {
                 [key: string]: string;
@@ -2033,7 +2038,7 @@ export interface components {
         /** @description How far a starting environment has got. Steps happen in the order of the enum; one with nothing to do is passed over. total, where a step can be measured, is in unit: bytes, or a clone's objects. */
         StartProgress: {
             /** @enum {string} */
-            step: "download" | "unpack" | "snapshot" | "disks" | "boot" | "network" | "profile" | "workspace";
+            step: "download" | "unpack" | "snapshot" | "disks" | "boot" | "network" | "profile" | "tailscale" | "workspace";
             /** Format: int64 */
             done?: number;
             /** Format: int64 */
@@ -2042,6 +2047,8 @@ export interface components {
             unit?: "bytes" | "objects";
             /** @description How fast it is going lately, in unit a second. */
             rate?: number;
+            /** @description Where the owner signs in for the start to go on: Tailscale's login link, which makes the environment the device of whoever follows it. Given to the owner alone. */
+            sign_in?: string;
         };
         /** @description What a running environment uses, as its worker last measured it. Rates are per second. */
         EnvironmentStats: {

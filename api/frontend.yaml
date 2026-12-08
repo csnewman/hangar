@@ -2436,11 +2436,11 @@ components:
     TemplateSetting:
       type: string
       description: A setting an environment takes from its template.
-      enum: [image, cpus, memory, display, gpu, dax, swap, memory_reclaim, repos, projects, access, trusted_folders,
-        web_names, packs, placement, name]
+      enum: [image, cpus, memory, display, gpu, dax, swap, memory_reclaim, tailscale, repos, projects, access,
+        trusted_folders, web_names, packs, placement, name]
       x-enum-varnames: [SettingImage, SettingCPUs, SettingMemory, SettingDisplay, SettingGPU, SettingDAX, SettingSwap,
-        SettingMemoryReclaim, SettingRepos, SettingProjects, SettingAccess, SettingTrustedFolders, SettingWebNames,
-        SettingPacks, SettingPlacement, SettingName]
+        SettingMemoryReclaim, SettingTailscale, SettingRepos, SettingProjects, SettingAccess, SettingTrustedFolders,
+        SettingWebNames, SettingPacks, SettingPlacement, SettingName]
 
     EnvironmentLogName:
       type: string
@@ -2693,6 +2693,22 @@ components:
             which its page links to: each is reached on
             <name>-env<short> after Hangar's host.
           items: { type: string }
+        tailscale:
+          type: object
+          additionalProperties: false
+          description: >-
+            The environment joins its owner's tailnet before its workspace is
+            set up, as a device of theirs, so its clones and programs reach
+            what only the tailnet reaches: its start shows the owner a link
+            to sign in to Tailscale at, once, and it reaches out to the
+            tailnet, taking no connection from it. Needs an image with
+            Tailscale, as Hangar's base images have.
+          properties:
+            login_server:
+              type: string
+              description: >-
+                The coordination server's URL, for a tailnet run by Headscale
+                or another; absent is Tailscale's own.
         placement:
           type: object
           description: >-
@@ -3033,7 +3049,7 @@ components:
       properties:
         step:
           type: string
-          enum: [download, unpack, snapshot, disks, boot, network, profile, workspace]
+          enum: [download, unpack, snapshot, disks, boot, network, profile, tailscale, workspace]
         done: { type: integer, format: int64 }
         total: { type: integer, format: int64 }
         unit:
@@ -3042,6 +3058,12 @@ components:
         rate:
           type: number
           description: How fast it is going lately, in unit a second.
+        sign_in:
+          type: string
+          description: >-
+            Where the owner signs in for the start to go on: Tailscale's
+            login link, which makes the environment the device of whoever
+            follows it. Given to the owner alone.
 
     EnvironmentStats:
       type: object

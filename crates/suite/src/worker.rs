@@ -9,7 +9,9 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use hangar_api::{DesiredState, EnvironmentSpec, GuestAgent, ObservedEnvironment, Phase};
+use hangar_api::{
+    DesiredState, EnvironmentSpec, GuestAgent, ObservedEnvironment, Phase, Progress, Step,
+};
 use hangar_vm::log::Log;
 use hangar_worker::config::Config;
 use hangar_worker::{Runtime, Worker as RealWorker};
@@ -52,6 +54,10 @@ pub const WEB_PORTS: [u16; 2] = [80, 8080];
 
 /// The label a template's placement names to land on the suite's workers.
 pub const LABEL: (&str, &str) = ("runtime", "fake");
+
+/// Where the suite's guests that join a tailnet wait for their owner to
+/// sign in, after their environment's ID.
+pub const TAILSCALE_LOGIN: &str = "https://login.tailscale.example/a/";
 
 /// A worker, connected to its server until it goes.
 pub struct Worker {
@@ -183,19 +189,39 @@ impl Runtime for Machines {
     }
 
     fn observe(&self) -> Vec<ObservedEnvironment> {
+        let specs = self.specs.lock().unwrap();
         self.held
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, desired)| ObservedEnvironment {
+            .map(|(id, desired)| {
+                // One that joins a tailnet waits for its owner to sign in,
+                // as a real one does until they have.
+                let tailnet = *desired == DesiredState::Running
+                    && specs.get(id).is_some_and(|s| s.spec.tailscale.is_some());
+                (id, desired, tailnet)
+            })
+            .map(|(id, desired, tailnet)| ObservedEnvironment {
                 id: id.clone(),
                 phase: match desired {
+                    _ if tailnet => Phase::Starting,
                     DesiredState::Running => Phase::Running,
                     DesiredState::Suspended => Phase::Suspended,
                     _ => Phase::Stopped,
                 },
-                reason: String::new(),
-                progress: None,
+                reason: if tailnet {
+                    "waiting for you to sign in to Tailscale".into()
+                } else {
+                    String::new()
+                },
+                progress: tailnet.then(|| Progress {
+                    step: Step::Tailscale,
+                    done: 0,
+                    total: 0,
+                    unit: String::new(),
+                    rate: 0.0,
+                    sign_in: format!("{TAILSCALE_LOGIN}{id}"),
+                }),
                 stats: None,
                 image_digest: String::new(),
                 image_pinned: false,
@@ -203,7 +229,7 @@ impl Runtime for Machines {
                 image_rollback: None,
                 // A running one's agent is one release behind, as a guest
                 // booted before its worker was upgraded would be.
-                guest_agent: (*desired == DesiredState::Running).then(|| GuestAgent {
+                guest_agent: (*desired == DesiredState::Running && !tailnet).then(|| GuestAgent {
                     protocol: 1,
                     build: "suite".into(),
                     outdated: true,
