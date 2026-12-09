@@ -840,19 +840,42 @@ async fn events(State(app): State<Shared>, s: Signed, headers: HeaderMap) -> Res
         .and_then(Mark::parse);
     // Watching before the first listing, so nothing between is missed.
     let watch = app.store.signals.watch_changes();
+    let gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|e| e.trim().starts_with("gzip")));
     tokio::spawn(async move {
         if let Err(e) = stream(&app, &s.principal, &watch, &tx, since).await {
             eprintln!("hangar-server: the event stream: {e}");
         }
     });
-    (
-        [
-            (header::CONTENT_TYPE, "text/event-stream"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
-    )
-        .into_response()
+    let events = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let mut resp = if gzip {
+        // One gzip stream for the whole of it, flushed at each event so
+        // each goes at once: an environment's events are much like the
+        // ones before.
+        use std::io::Write;
+        use tokio_stream::StreamExt;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+        let events = events.map(move |chunk| {
+            let chunk = chunk?;
+            // Writing to memory cannot fail.
+            let _ = gz.write_all(&chunk);
+            let _ = gz.flush();
+            Ok::<_, Infallible>(Bytes::from(std::mem::take(gz.get_mut())))
+        });
+        let mut r = axum::body::Body::from_stream(events).into_response();
+        r.headers_mut()
+            .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        r
+    } else {
+        axum::body::Body::from_stream(events).into_response()
+    };
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
+    h.insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
+    h.insert(header::VARY, "accept-encoding".parse().unwrap());
+    resp
 }
 
 type Sender = tokio::sync::mpsc::Sender<Result<Bytes, Infallible>>;

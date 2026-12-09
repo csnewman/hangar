@@ -61,6 +61,11 @@ impl Rules {
             (Method::GET, "/api/v1/me/links/{place}/relay".into()),
             Access::SignedIn,
         );
+        // A socket taken up again: the session's own owner alone.
+        r.insert(
+            (Method::GET, "/api/v1/wire/{token}".into()),
+            Access::SignedIn,
+        );
         for prefix in ["/api/frontend", "/api/v1"] {
             for socket in ["terminal", "code", "desktop"] {
                 r.insert(

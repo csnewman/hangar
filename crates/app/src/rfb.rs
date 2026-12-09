@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use tungstenite::Message;
+use crate::ws::Message;
 
 /// The desktop's pixels: BGRA, a row after another, and a count of the
 /// changes, so the window draws them once each.
@@ -137,11 +137,10 @@ impl Drop for Connection {
 /// The socket's bytes as a stream, read a message at a time; what the
 /// window asks is sent while waiting for more.
 struct Wire<'a> {
-    ws: crate::ws::Socket,
+    ws: crate::ws::Wire,
     buf: Vec<u8>,
     at: usize,
     rx: &'a Receiver<Command>,
-    live: crate::ws::Liveness,
 }
 
 /// How the wire's reading ended, short of an error: the window closed it.
@@ -176,47 +175,77 @@ impl Wire<'_> {
                     b
                 }
                 Ok(Command::Close) | Err(TryRecvError::Disconnected) => {
-                    let _ = self.ws.close(None);
-                    let _ = self.ws.flush();
+                    self.ws.close();
                     return Err(CLOSED.into());
                 }
                 Err(TryRecvError::Empty) => break,
             };
-            self.write(&msg)?;
+            if let Err(why) = self.write(&msg) {
+                self.recover(why)?;
+            }
         }
         Ok(())
     }
 
     fn write(&mut self, b: &[u8]) -> Result<(), String> {
-        self.ws
-            .send(Message::Binary(b.to_vec().into()))
-            .map_err(|e| e.to_string())
+        self.ws.send(Message::Binary(b.to_vec()))
+    }
+
+    /// Takes a lost connection up again over Hangar's wire, waiting longer
+    /// between tries, until it is or cannot be: what is pointed and typed
+    /// meanwhile is dropped, not sent late.
+    fn recover(&mut self, why: String) -> Result<(), String> {
+        let mut wait = std::time::Duration::from_millis(500);
+        loop {
+            if !self.ws.resumable() {
+                return Err(why);
+            }
+            let until = std::time::Instant::now() + wait;
+            loop {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match self.rx.recv_timeout(left) {
+                    Ok(Command::Close) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        self.ws.close();
+                        return Err(CLOSED.into());
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                }
+            }
+            match self.ws.resume() {
+                Ok(()) => return Ok(()),
+                Err(_) if self.ws.resumable() => {
+                    wait = (wait * 2).min(std::time::Duration::from_secs(10));
+                }
+                Err(_) => return Err(why),
+            }
+        }
     }
 
     /// Waits until n bytes are there.
     fn fill(&mut self, n: usize) -> Result<(), String> {
         while self.buf.len() - self.at < n {
             self.commands()?;
-            self.live.check(&mut self.ws)?;
-            let _ = self.ws.flush();
             match self.ws.read() {
-                Ok(Message::Binary(b)) => {
-                    self.live.heard();
+                Ok(Some(Message::Binary(b))) => {
                     if self.at > 0 && self.at == self.buf.len() {
                         self.buf.clear();
                         self.at = 0;
                     }
                     self.buf.extend_from_slice(&b);
                 }
-                Ok(Message::Close(f)) => {
-                    return Err(f
-                        .map(|f| f.reason.to_string())
-                        .filter(|r| !r.is_empty())
-                        .unwrap_or_else(|| "the desktop closed the connection".into()));
+                Ok(Some(Message::Close(_, why))) => {
+                    return Err(if why.is_empty() {
+                        "the desktop closed the connection".into()
+                    } else {
+                        why
+                    });
                 }
-                Ok(_) => self.live.heard(),
-                Err(e) if crate::ws::idle(&e) => {}
-                Err(e) => return Err(e.to_string()),
+                Ok(_) => {}
+                Err(why) => self.recover(why)?,
             }
         }
         Ok(())
@@ -259,15 +288,12 @@ fn run(
     fb: &Mutex<Framebuffer>,
     events: &impl Fn(Event) -> bool,
 ) -> Result<(), String> {
-    let ws = crate::ws::connect(url, auth).map_err(|e| match e {
-        crate::ws::ConnectError::Refused(_, why) | crate::ws::ConnectError::Unreachable(why) => why,
-    })?;
+    let ws = crate::ws::Wire::connect(url, auth).map_err(|e| e.to_string())?;
     let mut w = Wire {
         ws,
         buf: Vec::new(),
         at: 0,
         rx,
-        live: crate::ws::Liveness::default(),
     };
     let closed = |e: String| if e == CLOSED { Ok(()) } else { Err(e) };
     match session(&mut w, fb, events) {

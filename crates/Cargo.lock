@@ -3753,6 +3753,7 @@ dependencies = [
  "hangar-openapi",
  "hangar-proto",
  "hangar-proxmox",
+ "hangar-wire",
  "image",
  "keyring",
  "libc",
@@ -3933,10 +3934,12 @@ dependencies = [
  "bytes",
  "chrono",
  "curve25519-dalek",
+ "flate2",
  "form_urlencoded",
  "futures-util",
  "hangar-api",
  "hangar-openapi",
+ "hangar-wire",
  "hickory-proto",
  "hmac 0.12.1",
  "hyper",
@@ -3975,11 +3978,13 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "flate2",
  "futures-core",
  "futures-util",
  "hangar-api",
  "hangar-openapi",
  "hangar-vm",
+ "hangar-wire",
  "hangar-worker",
  "hickory-proto",
  "postgres",
@@ -4026,6 +4031,14 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "tokio-util",
+]
+
+[[package]]
+name = "hangar-wire"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "tokio",
 ]
 
 [[package]]

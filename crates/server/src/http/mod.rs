@@ -13,6 +13,7 @@ mod keys;
 mod link;
 mod packs;
 mod signin;
+pub mod sockets;
 mod streams;
 mod web;
 mod worker;
@@ -55,6 +56,8 @@ pub struct App {
     pub link_files: Arc<crate::linkfiles::Files>,
     /// The manifests and blobs of linked people's repositories coming in.
     pub link_images: Arc<crate::linkimages::Images>,
+    /// The sessions of clients speaking Hangar's wire.
+    pub sockets: Arc<sockets::Hub>,
 }
 
 impl App {
@@ -74,6 +77,7 @@ impl App {
             link_conns: Arc::default(),
             link_files: Arc::default(),
             link_images: Arc::default(),
+            sockets: Arc::default(),
             store,
             cfg,
             rules: access::Rules::from_specs(),
@@ -124,6 +128,7 @@ pub fn router(app: Shared) -> Router {
                 .merge(catalog::client())
                 .merge(environments::client())
                 .merge(streams::client())
+                .merge(sockets::client())
                 .merge(keys::client())
                 .merge(packs::client())
                 .merge(images::client())

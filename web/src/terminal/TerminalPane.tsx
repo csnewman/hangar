@@ -231,6 +231,9 @@ export function TerminalPane({
     // sent: it would be typed into whatever reads the input now.
     let replayLeft = 0
     let replaying = false
+    // Where in the session's output the terminal has read to, when the
+    // agent says, so a connection made again asks only for what follows.
+    let readTo: number | undefined
     // Whether this pane has been attached, and whether the shell it was
     // attached to went with a restart of the environment.
     let wasLive = false
@@ -243,16 +246,18 @@ export function TerminalPane({
 
     const connect = () => {
       conn = new Connection(env, current, initialDir.current, want?.cols ?? term.cols, want?.rows ?? term.rows, {
-        attached: (s, history, mine) => {
+        attached: (s, history, mine, start) => {
           replayLeft = history
           replaying = history > 0
+          readTo = start.from
           current = s.id
           initial.current = s.id
           backoff = 500
           wasLive = true
           // The replay that follows is the session's recent output from
-          // wherever it starts, so the screen is cleared for it.
-          term.reset()
+          // wherever it starts, so the screen is cleared for it; unless it
+          // carries on from what the screen shows.
+          if (!start.resumed) term.reset()
           size = { cols: s.cols, rows: s.rows, viewers: s.clients, mine }
           show()
           if (restarted) {
@@ -271,6 +276,7 @@ export function TerminalPane({
           show()
         },
         output: (data) => {
+          if (readTo !== undefined) readTo += data.length
           if (replayLeft <= 0) {
             term.write(data)
             return
@@ -291,6 +297,7 @@ export function TerminalPane({
           if (disposed) return
           if (why === 'no such session' && wasLive && current) {
             current = undefined
+            readTo = undefined
             initial.current = undefined
             restarted = true
             setState('reconnecting')
@@ -312,7 +319,7 @@ export function TerminalPane({
           }, backoff)
           backoff = Math.min(backoff * 2, 5000)
         },
-      })
+      }, readTo)
     }
     // On the next tick: a pane mounted and at once unmounted -- as React's
     // development mode does to every component -- must not open a

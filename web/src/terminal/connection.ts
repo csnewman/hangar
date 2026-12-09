@@ -18,6 +18,19 @@ interface Reply {
   session?: SessionInfo
   history?: number
   owner?: boolean
+  // Where in the session's output, in bytes from its start, the output
+  // that follows begins; from an agent that says.
+  from?: number
+  // Whether that is where this connection had read to, asked as since:
+  // the output carries on from what the terminal shows.
+  resumed?: boolean
+}
+
+// Where the output an attach sends begins, and whether it carries on from
+// what was read before.
+export interface Start {
+  from?: number
+  resumed: boolean
 }
 
 // TerminalSize is the terminal's size, as the server tells it: how many
@@ -40,9 +53,10 @@ const EXIT = 0x78 // 'x'
 export interface ConnectionEvents {
   // attached is called with the session once the server has attached to it,
   // before any of its output: the output that follows starts with a replay
-  // of the session's recent history, history bytes long. mine is whether
+  // of the session's recent history, history bytes long, or when start says
+  // it is resumed, only what followed what was read before. mine is whether
   // this connection holds the size.
-  attached(session: SessionInfo, history: number, mine: boolean): void
+  attached(session: SessionInfo, history: number, mine: boolean, start: Start): void
   output(data: Uint8Array): void
   // size is called whenever the terminal's size, its viewers or who holds
   // the size changes.
@@ -70,10 +84,13 @@ export class Connection {
     cols: number,
     rows: number,
     events: ConnectionEvents,
+    since?: number,
   ) {
     const q = new URLSearchParams({ cols: String(cols), rows: String(rows) })
-    if (session) q.set('session', session)
-    else if (dir) q.set('dir', dir)
+    if (session) {
+      q.set('session', session)
+      if (since !== undefined) q.set('since', String(since))
+    } else if (dir) q.set('dir', dir)
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
     this.ws = new WebSocket(`${scheme}://${location.host}/api/frontend/environments/${env}/terminal?${q}`)
     this.ws.binaryType = 'arraybuffer'
@@ -89,7 +106,10 @@ export class Connection {
           return
         }
         attached = true
-        events.attached(reply.session, reply.history ?? 0, reply.owner ?? false)
+        events.attached(reply.session, reply.history ?? 0, reply.owner ?? false, {
+          from: reply.from,
+          resumed: reply.resumed ?? false,
+        })
         return
       }
       const msg = new Uint8Array(e.data as ArrayBuffer)

@@ -277,3 +277,39 @@ fn the_shell_is_told_its_terminal() {
         ("hangar".to_string(), None)
     );
 }
+
+#[tokio::test]
+async fn a_connection_that_read_some_of_the_output_is_sent_the_rest() {
+    let m = manager();
+    let (mut first, r) = dial(&m, attach("", 80, 24)).await;
+    assert_eq!((r.from, r.resumed), (Some(0), false), "{r:?}");
+    let id = r.session.expect("a session").id;
+    first.until("hello").await;
+    first.send("one\n").await;
+    first.until("got:one").await;
+    let read = first.out.len() as u64;
+    drop(first);
+
+    // While nobody watches, the shell says more.
+    let (mut other, _) = dial(&m, attach(&id, 0, 0)).await;
+    other.send("two\n").await;
+    other.until("got:two").await;
+    drop(other);
+
+    // Back from where it had read to: only what followed.
+    let mut again = attach(&id, 0, 0);
+    again.since = Some(read);
+    let (mut back, r) = dial(&m, again).await;
+    assert_eq!((r.from, r.resumed), (Some(read), true), "{r:?}");
+    assert_eq!(r.history, "two\r\ngot:two\r\n".len(), "{r:?}");
+    back.until("got:two").await;
+    assert_eq!(back.out, "two\r\ngot:two\r\n");
+
+    // Somewhere the session never reached: everything kept, afresh.
+    let mut beyond = attach(&id, 0, 0);
+    beyond.since = Some(1 << 40);
+    let (mut fresh, r) = dial(&m, beyond).await;
+    assert_eq!((r.from, r.resumed), (Some(0), false), "{r:?}");
+    fresh.until("got:two").await;
+    assert!(fresh.out.starts_with("hello"), "{:?}", fresh.out);
+}

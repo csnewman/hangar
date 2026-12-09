@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -17,9 +17,11 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
+use super::sockets::{self, Carry, Socket};
 use super::{ApiError, Body, List, Shared, Signed, Via, code};
 use crate::environments::{self as envs, View};
 use crate::tunnel::{self, Conn, Header, OpenError};
+use hangar_wire::Message;
 
 pub fn frontend() -> Router<Shared> {
     Router::new()
@@ -65,11 +67,6 @@ pub fn client() -> Router<Shared> {
 const NOT_RUNNING: &str = "the environment is not running";
 const UNREACHABLE: &str = "the environment's worker cannot be reached from this server just now";
 const NOT_PLACED: &str = "the environment has not been placed on a worker yet, so it has no logs";
-
-/// How often a socket is pinged, and how soon its pong must come back: a
-/// laptop shut or a network gone leaves a socket nothing at the other end
-/// will close, and what it holds in the environment would be held for good.
-const SOCKET_PING: Duration = Duration::from_secs(20);
 
 /// The largest terminal frame's payload.
 const MAX_TERMINAL_FRAME: usize = 1 << 20;
@@ -217,79 +214,6 @@ async fn upgrade(
     .await
     .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.body_text()))?;
     Ok(ws.protocols(protocols.iter().copied()))
-}
-
-async fn close(ws: &mut WebSocket, code: u16, reason: &str) {
-    let _ = ws
-        .send(Message::Close(Some(CloseFrame {
-            code,
-            reason: reason.into(),
-        })))
-        .await;
-}
-
-/// Pings a socket every SOCKET_PING, ending it when a pong did not come
-/// back in time: ping says whether one may be sent.
-struct KeepAlive {
-    tick: tokio::time::Interval,
-    waiting: bool,
-}
-
-impl KeepAlive {
-    fn new() -> KeepAlive {
-        let mut tick = tokio::time::interval(SOCKET_PING);
-        tick.reset();
-        KeepAlive {
-            tick,
-            waiting: false,
-        }
-    }
-
-    /// Waits for the next ping, and says whether the socket is alive.
-    async fn due(&mut self) -> bool {
-        self.tick.tick().await;
-        !std::mem::replace(&mut self.waiting, true)
-    }
-
-    fn pong(&mut self) {
-        self.waiting = false;
-    }
-}
-
-/// What a socket said: a message to act on, a ping of the client's own
-/// answered, or its end.
-enum Said {
-    Binary(bytes::Bytes),
-    Other,
-    End,
-}
-
-/// Takes one message from a socket, answering a client's text "ping" with
-/// "pong" when answer_pings: a browser cannot see the socket's own pings.
-async fn heard(
-    ws: &mut WebSocket,
-    msg: Option<Result<Message, axum::Error>>,
-    keep: &mut KeepAlive,
-    answer_pings: bool,
-) -> Said {
-    match msg {
-        Some(Ok(Message::Binary(b))) => Said::Binary(b),
-        Some(Ok(Message::Text(t))) => {
-            if answer_pings
-                && t.as_str() == "ping"
-                && ws.send(Message::Text("pong".into())).await.is_err()
-            {
-                return Said::End;
-            }
-            Said::Other
-        }
-        Some(Ok(Message::Pong(_))) => {
-            keep.pong();
-            Said::Other
-        }
-        Some(Ok(Message::Ping(_))) => Said::Other,
-        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => Said::End,
-    }
 }
 
 async fn sign_in_ports(
@@ -488,26 +412,41 @@ async fn terminal_socket(
                     req[k.as_ref()] = json!(n);
                 }
             }
+            // Where in the session's output the client has read to, for
+            // the agent to send only what follows when it still has it.
+            "since" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    req["since"] = json!(n);
+                }
+            }
             _ => {}
         }
     }
     same_origin(&parts)?;
+    let wire = sockets::wants_wire(&parts);
     let (_, conn, rest, reply) = terminal(&app, &s, &id, req).await?;
     let ws = upgrade(&app, parts, &[]).await?;
-    Ok(ws.on_upgrade(move |ws| bridge_terminal(ws, conn, rest, reply)))
+    let carry = Carry {
+        compress: true,
+        limit: MAX_TERMINAL_FRAME + 1,
+        answer_pings: true,
+        ping: true,
+    };
+    Ok(sockets::serve(
+        &app,
+        s.principal.user_id,
+        wire,
+        ws,
+        carry,
+        move |sock| bridge_terminal(sock, conn, rest, reply),
+    ))
 }
 
-async fn bridge_terminal(mut ws: WebSocket, mut conn: Conn, mut rbuf: BytesMut, reply: Value) {
-    if ws
-        .send(Message::Text(reply.to_string().into()))
-        .await
-        .is_err()
-        || !reply_str(&reply, "err").is_empty()
-    {
-        close(&mut ws, 1000, "").await;
+async fn bridge_terminal(mut sock: Socket, mut conn: Conn, mut rbuf: BytesMut, reply: Value) {
+    if !sock.send(Message::Text(reply.to_string())).await || !reply_str(&reply, "err").is_empty() {
+        sock.close(1000, "").await;
         return;
     }
-    let mut keep = KeepAlive::new();
     loop {
         // Frames already read go first.
         while rbuf.len() >= 5 {
@@ -523,11 +462,11 @@ async fn bridge_terminal(mut ws: WebSocket, mut conn: Conn, mut rbuf: BytesMut, 
             let mut msg = Vec::with_capacity(n + 1);
             msg.push(typ);
             msg.extend_from_slice(&rbuf.split_to(n));
-            if ws.send(Message::Binary(msg.into())).await.is_err() {
+            if !sock.send(Message::Binary(msg)).await {
                 return;
             }
             if typ == b'x' {
-                close(&mut ws, 1000, "the shell exited").await;
+                sock.close(1000, "the shell exited").await;
                 return;
             }
         }
@@ -537,8 +476,8 @@ async fn bridge_terminal(mut ws: WebSocket, mut conn: Conn, mut rbuf: BytesMut, 
                     return;
                 }
             }
-            msg = ws.recv() => match heard(&mut ws, msg, &mut keep, true).await {
-                Said::Binary(m) if !m.is_empty() && matches!(m[0], b'i' | b'r' | b'p') => {
+            m = sock.recv() => match m {
+                Some(Message::Binary(m)) if !m.is_empty() && matches!(m[0], b'i' | b'r' | b'p') => {
                     let payload = &m[1..];
                     if payload.len() > MAX_TERMINAL_FRAME {
                         return;
@@ -551,14 +490,9 @@ async fn bridge_terminal(mut ws: WebSocket, mut conn: Conn, mut rbuf: BytesMut, 
                         return;
                     }
                 }
-                Said::End => return,
-                _ => {}
+                Some(Message::Close(..)) | None => return,
+                Some(_) => {}
             },
-            alive = keep.due() => {
-                if !alive || ws.send(Message::Ping(bytes::Bytes::new())).await.is_err() {
-                    return;
-                }
-            }
         }
     }
 }
@@ -602,12 +536,25 @@ async fn code_socket(
     send_line(&mut conn, &req)
         .await
         .map_err(|_| unreachable_error())?;
+    let wire = sockets::wants_wire(&parts);
     let ws = upgrade(&app, parts, &[]).await?;
-    Ok(ws.on_upgrade(move |ws| bridge_code(ws, conn)))
+    let carry = Carry {
+        compress: true,
+        limit: MAX_CODE_FRAME,
+        answer_pings: true,
+        ping: true,
+    };
+    Ok(sockets::serve(
+        &app,
+        s.principal.user_id,
+        wire,
+        ws,
+        carry,
+        move |sock| bridge_code(sock, conn),
+    ))
 }
 
-async fn bridge_code(mut ws: WebSocket, mut conn: Conn) {
-    let mut keep = KeepAlive::new();
+async fn bridge_code(mut sock: Socket, mut conn: Conn) {
     let mut rbuf = BytesMut::new();
     let mut received = false;
     'relay: loop {
@@ -622,11 +569,7 @@ async fn bridge_code(mut ws: WebSocket, mut conn: Conn) {
             }
             rbuf.advance(4);
             received = true;
-            if ws
-                .send(Message::Binary(rbuf.split_to(n).freeze()))
-                .await
-                .is_err()
-            {
+            if !sock.send(Message::Binary(rbuf.split_to(n).to_vec())).await {
                 break 'relay;
             }
         }
@@ -636,8 +579,8 @@ async fn bridge_code(mut ws: WebSocket, mut conn: Conn) {
                     break 'relay;
                 }
             }
-            msg = ws.recv() => match heard(&mut ws, msg, &mut keep, true).await {
-                Said::Binary(m) => {
+            m = sock.recv() => match m {
+                Some(Message::Binary(m)) => {
                     if m.len() > MAX_CODE_FRAME {
                         break 'relay;
                     }
@@ -648,25 +591,16 @@ async fn bridge_code(mut ws: WebSocket, mut conn: Conn) {
                         break 'relay;
                     }
                 }
-                Said::End => break 'relay,
-                Said::Other => {}
+                Some(Message::Close(..)) | None => break 'relay,
+                Some(_) => {}
             },
-            alive = keep.due() => {
-                if !alive || ws.send(Message::Ping(bytes::Bytes::new())).await.is_err() {
-                    break 'relay;
-                }
-            }
         }
     }
     if received {
-        close(&mut ws, 1000, "").await;
+        sock.close(1000, "").await;
     } else {
-        close(
-            &mut ws,
-            1013,
-            "the environment's Code service is not available",
-        )
-        .await;
+        sock.close(1013, "the environment's Code service is not available")
+            .await;
     }
 }
 
@@ -707,13 +641,27 @@ async fn desktop_socket(
     send_line(&mut conn, &json!({ "op": "vnc" }))
         .await
         .map_err(|_| unreachable_error())?;
+    let wire = sockets::wants_wire(&parts);
     // noVNC may offer the "binary" subprotocol.
     let ws = upgrade(&app, parts, if web_ui { &["binary"] } else { &[] }).await?;
-    Ok(ws.on_upgrade(move |ws| bridge_desktop(ws, conn, web_ui)))
+    // RFB's pixels come compressed already.
+    let carry = Carry {
+        compress: false,
+        limit: 1 << 20,
+        answer_pings: web_ui,
+        ping: web_ui,
+    };
+    Ok(sockets::serve(
+        &app,
+        s.principal.user_id,
+        wire,
+        ws,
+        carry,
+        move |sock| bridge_desktop(sock, conn),
+    ))
 }
 
-async fn bridge_desktop(mut ws: WebSocket, mut conn: Conn, answer_pings: bool) {
-    let mut keep = KeepAlive::new();
+async fn bridge_desktop(mut sock: Socket, mut conn: Conn) {
     let mut buf = vec![0u8; 64 << 10];
     let mut sent = 0usize;
     loop {
@@ -721,32 +669,28 @@ async fn bridge_desktop(mut ws: WebSocket, mut conn: Conn, answer_pings: bool) {
             r = conn.read(&mut buf) => match r {
                 Ok(n) if n > 0 => {
                     sent += n;
-                    if ws.send(Message::Binary(bytes::Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                    if !sock.send(Message::Binary(buf[..n].to_vec())).await {
                         break;
                     }
                 }
                 _ => break,
             },
-            msg = ws.recv() => match heard(&mut ws, msg, &mut keep, answer_pings).await {
-                Said::Binary(m) => {
+            m = sock.recv() => match m {
+                Some(Message::Binary(m)) => {
                     if conn.write_all(&m).await.is_err() {
                         break;
                     }
                 }
-                Said::End => break,
-                Said::Other => {}
+                Some(Message::Close(..)) | None => break,
+                Some(_) => {}
             },
-            alive = keep.due(), if answer_pings => {
-                if !alive || ws.send(Message::Ping(bytes::Bytes::new())).await.is_err() {
-                    break;
-                }
-            }
         }
     }
     if sent == 0 {
-        close(&mut ws, 1013, "the environment's desktop is not running").await;
+        sock.close(1013, "the environment's desktop is not running")
+            .await;
     } else {
-        close(&mut ws, 1000, "").await;
+        sock.close(1000, "").await;
     }
 }
 

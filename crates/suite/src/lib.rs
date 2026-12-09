@@ -228,6 +228,41 @@ impl Server {
         }
     }
 
+    /// As socket, with headers of the client's own, giving the answer's
+    /// headers too.
+    pub async fn socket_with(
+        &self,
+        token: &str,
+        path: &str,
+        headers: &[(&'static str, String)],
+    ) -> Result<
+        (
+            tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            tokio_tungstenite::tungstenite::http::HeaderMap,
+        ),
+        u16,
+    > {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
+            .await
+            .expect("reaching the server");
+        let mut req = format!("ws://{HOST}:{}/api/v1{path}", self.port)
+            .into_client_request()
+            .expect("a WebSocket request");
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {token}").parse().expect("a header"),
+        );
+        for (k, v) in headers {
+            req.headers_mut().insert(*k, v.parse().expect("a header"));
+        }
+        match tokio_tungstenite::client_async(req, tcp).await {
+            Ok((ws, resp)) => Ok((ws, resp.headers().clone())),
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) => Err(r.status().as_u16()),
+            Err(e) => panic!("opening {path}: {e}"),
+        }
+    }
+
     /// The server's port.
     pub fn port(&self) -> u16 {
         self.port

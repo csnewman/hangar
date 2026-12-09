@@ -3,9 +3,11 @@
 //! by id, and the service's events, on a thread of its own; and the
 //! language servers' messages it relays, each tagged with the server's
 //! number. A connection that drops, or stops answering (as one does across
-//! the machine's sleep), is dialled again, and the service greeted again:
-//! what was open on it (documents, language servers) is opened again by
-//! its owner, as on the first Ready.
+//! the machine's sleep), is taken up again where it left off over Hangar's
+//! wire (crates/wire), calls waiting meanwhile and answered then; when that
+//! cannot be, it is dialled again, and the service greeted again: what was
+//! open on it (documents, language servers) is opened again by its owner,
+//! as on the first Ready.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -15,10 +17,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tungstenite::Message;
 
 use crate::api::Client;
-use crate::ws::{ConnectError, Liveness};
+use crate::ws::{ConnectError, Message, Wire};
 
 /// What the connection tells its owner.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +27,12 @@ pub enum Notice {
     /// The service answered hello: the folder it works in, and more. Told
     /// again each time the connection is made again.
     Ready(Value),
+    /// The connection dropped and is being taken up again where it left
+    /// off, in the time given or at once when told to retry: what is open
+    /// stays open, and calls wait.
+    Stalled { why: String, retry_in: Duration },
+    /// Taken up again, nothing lost.
+    Resumed,
     /// One of the service's events: fs.changed, git.changed, ...
     Event(String, Value),
     /// A language server's message, by the number lsp.start gave it.
@@ -111,7 +118,12 @@ impl Code {
                 let mut wait = RETRY_FIRST;
                 loop {
                     let hello = request(0, "hello", json!({ "root": root }));
-                    let ended = run(&url, &auth, hello, &rx, &pending, &state, &notices);
+                    let ended = match Wire::connect(&url, &auth) {
+                        Ok(mut wire) => {
+                            carry(&mut wire, hello, &rx, &pending, &state, &notices, &mut wait)
+                        }
+                        Err(e) => Err(e),
+                    };
                     // What was asked of the connection lost is not answered.
                     state.store(DOWN, Ordering::SeqCst);
                     for (_, waiting) in pending.lock().unwrap().drain() {
@@ -137,7 +149,7 @@ impl Code {
                     }) {
                         return;
                     }
-                    let woke = pause(wait, &rx);
+                    let woke = pause(wait, &rx, None);
                     if woke == Woke::Closed || !notices(Notice::Redialling) {
                         return;
                     }
@@ -209,8 +221,10 @@ enum Woke {
 }
 
 /// Waits before dialling again, until the wait ends, Retry or the
-/// connection is closed, dropping what was sent for the connection lost.
-fn pause(wait: Duration, rx: &Receiver<Out>) -> Woke {
+/// connection is closed. What is sent meanwhile goes to wire, which sends
+/// it once it is taken up again; with no wire to take up, it is dropped,
+/// as what it was for belonged to the connection lost.
+fn pause(wait: Duration, rx: &Receiver<Out>, mut wire: Option<&mut Wire>) -> Woke {
     let until = Instant::now() + wait;
     loop {
         let left = until.saturating_duration_since(Instant::now());
@@ -218,7 +232,11 @@ fn pause(wait: Duration, rx: &Receiver<Out>) -> Woke {
             return Woke::Elapsed;
         }
         match rx.recv_timeout(left) {
-            Ok(Out::Frame(_)) => {}
+            Ok(Out::Frame(f)) => {
+                if let Some(w) = wire.as_deref_mut() {
+                    let _ = w.send(Message::Binary(f));
+                }
+            }
             Ok(Out::Retry) => return Woke::Retry,
             Ok(Out::Close) | Err(RecvTimeoutError::Disconnected) => return Woke::Closed,
             Err(RecvTimeoutError::Timeout) => return Woke::Elapsed,
@@ -236,19 +254,78 @@ fn request(id: u64, method: &str, params: Value) -> Vec<u8> {
     b
 }
 
-/// One connection, until it ends; one that cannot be made is the Err.
-fn run(
-    url: &str,
-    auth: &str,
+/// Runs a connection, taking it up again over the wire each time it is
+/// lost while it can be; a refusal is the Err.
+fn carry(
+    wire: &mut Wire,
     hello: Vec<u8>,
     rx: &Receiver<Out>,
     pending: &Pending,
     state: &AtomicU8,
     notices: &impl Fn(Notice) -> bool,
+    wait: &mut Duration,
 ) -> Result<End, ConnectError> {
-    let mut ws = crate::ws::connect(url, auth)?;
+    let mut hello = Some(hello);
+    let mut ready = false;
+    loop {
+        let (r, why) = match run(wire, hello.take(), rx, pending, state, notices, ready)? {
+            End::Done => return Ok(End::Done),
+            End::Lost { ready, why } => (ready, why),
+        };
+        ready = r;
+        if ready {
+            *wait = RETRY_FIRST;
+        }
+        if !wire.resumable() {
+            return Ok(End::Lost { ready, why });
+        }
+        let mut why = why;
+        loop {
+            if !notices(Notice::Stalled {
+                why: why.clone(),
+                retry_in: *wait,
+            }) {
+                return Ok(End::Done);
+            }
+            let woke = pause(*wait, rx, Some(wire));
+            if woke == Woke::Closed || !notices(Notice::Redialling) {
+                wire.close();
+                return Ok(End::Done);
+            }
+            *wait = match woke {
+                Woke::Retry => RETRY_FIRST,
+                _ => (*wait * 2).min(RETRY_MAX),
+            };
+            match wire.resume() {
+                Ok(()) => {
+                    *wait = RETRY_FIRST;
+                    if !notices(Notice::Resumed) {
+                        wire.close();
+                        return Ok(End::Done);
+                    }
+                    break;
+                }
+                Err(e) if wire.resumable() => why = e.to_string(),
+                Err(_) => return Ok(End::Lost { ready, why }),
+            }
+        }
+    }
+}
+
+/// One connection, until it ends or is lost: hello greets the service on a
+/// connection made afresh, and ready says whether it has answered, as on
+/// one taken up again; a refusal is the Err.
+fn run(
+    wire: &mut Wire,
+    hello: Option<Vec<u8>>,
+    rx: &Receiver<Out>,
+    pending: &Pending,
+    state: &AtomicU8,
+    notices: &impl Fn(Notice) -> bool,
+    mut ready: bool,
+) -> Result<End, ConnectError> {
     // What was sent for a connection lost before this one is not sent on it.
-    if state.load(Ordering::SeqCst) == DOWN {
+    if hello.is_some() && state.load(Ordering::SeqCst) == DOWN {
         loop {
             match rx.try_recv() {
                 Ok(Out::Frame(_) | Out::Retry) => {}
@@ -257,39 +334,33 @@ fn run(
             }
         }
     }
-    let mut ready = false;
     let lost = |ready: bool, why: String| Ok(End::Lost { ready, why });
-    if let Err(e) = ws.write(Message::Binary(hello.into())) {
-        return lost(ready, crate::ws::lost(&e));
+    if let Some(hello) = hello
+        && let Err(why) = wire.send(Message::Binary(hello))
+    {
+        return lost(ready, why);
     }
-    let mut live = Liveness::default();
     loop {
         loop {
             match rx.try_recv() {
                 Ok(Out::Frame(f)) => {
-                    if let Err(e) = ws.write(Message::Binary(f.into())) {
-                        return lost(ready, crate::ws::lost(&e));
+                    if let Err(why) = wire.send(Message::Binary(f)) {
+                        return lost(ready, why);
                     }
                 }
                 Ok(Out::Retry) => {}
                 Ok(Out::Close) | Err(TryRecvError::Disconnected) => {
-                    let _ = ws.close(None);
-                    let _ = ws.flush();
+                    wire.close();
                     return Ok(End::Done);
                 }
                 Err(TryRecvError::Empty) => break,
             }
         }
-        if let Err(why) = live.check(&mut ws) {
-            return lost(ready, why);
-        }
-        let _ = ws.flush();
-        let msg = match ws.read() {
-            Ok(m) => m,
-            Err(e) if crate::ws::idle(&e) => continue,
-            Err(e) => return lost(ready, crate::ws::lost(&e)),
+        let msg = match wire.read() {
+            Ok(Some(m)) => m,
+            Ok(None) => continue,
+            Err(why) => return lost(ready, why),
         };
-        live.heard();
         let b = match msg {
             Message::Binary(b) if b.first() == Some(&b'l') && b.len() >= 5 => {
                 let server = u32::from_be_bytes([b[1], b[2], b[3], b[4]]);
@@ -301,10 +372,11 @@ fn run(
                 continue;
             }
             Message::Binary(b) if b.first() == Some(&b'r') => b,
-            Message::Close(f) => {
-                let why = match f {
-                    Some(f) if !f.reason.is_empty() => f.reason.to_string(),
-                    _ => "the service closed the connection".into(),
+            Message::Close(_, why) => {
+                let why = if why.is_empty() {
+                    "the service closed the connection".to_string()
+                } else {
+                    why
                 };
                 return lost(ready, why);
             }

@@ -125,6 +125,25 @@ pub fn pin(url: &str, fingerprint: &str) {
         .insert(crate::store::place_id(url), fingerprint.to_string());
 }
 
+/// TLS for url, as tls_for makes it, made once for each place and pin:
+/// one config is one cache of sessions, so a socket dialled again takes
+/// its TLS session up again rather than repeating the whole handshake,
+/// the server's certificates and all.
+pub fn tls_shared(url: &str) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    type Made =
+        std::collections::HashMap<(String, Option<String>), std::sync::Arc<rustls::ClientConfig>>;
+    static MADE: OnceLock<std::sync::Mutex<Made>> = OnceLock::new();
+    let id = crate::store::place_id(url);
+    let key = (id.clone(), pins().read().unwrap().get(&id).cloned());
+    let mut made = MADE.get_or_init(Default::default).lock().unwrap();
+    if let Some(c) = made.get(&key) {
+        return Ok(c.clone());
+    }
+    let c = std::sync::Arc::new(tls_for(url)?);
+    made.insert(key, c.clone());
+    Ok(c)
+}
+
 /// TLS for url: to its pinned certificate, if it has one, else checked as
 /// the system checks certificates.
 pub fn tls_for(url: &str) -> Result<rustls::ClientConfig, String> {
@@ -169,7 +188,7 @@ impl Client {
                 headers.insert(reqwest::header::AUTHORIZATION, auth);
             }
             let builder = reqwest::Client::builder()
-                .tls_backend_preconfigured(tls_for(url)?)
+                .tls_backend_preconfigured((*tls_shared(url)?).clone())
                 .connect_timeout(crate::ws::DIAL_WITHIN)
                 .default_headers(headers)
                 .user_agent(concat!("hangar-app/", env!("CARGO_PKG_VERSION")));
@@ -827,11 +846,14 @@ impl Client {
         cols: u16,
         rows: u16,
     ) -> (String, String) {
-        self.terminal_socket_in(id, session, cols, rows, None, None)
+        self.terminal_socket_in(id, session, cols, rows, None, None, None)
     }
 
     /// As terminal_socket, a new session starting in dir, its shell told
-    /// it runs in the terminal emulator term names, and that version.
+    /// it runs in the terminal emulator term names, and that version; or
+    /// attaching again having read the session's output to since, to be
+    /// sent only what follows.
+    #[allow(clippy::too_many_arguments)]
     pub fn terminal_socket_in(
         &self,
         id: &str,
@@ -840,6 +862,7 @@ impl Client {
         rows: u16,
         dir: Option<&str>,
         term: Option<(&str, &str)>,
+        since: Option<u64>,
     ) -> (String, String) {
         let base = match self.base.split_once("://") {
             Some(("https", rest)) => format!("wss://{rest}"),
@@ -847,6 +870,9 @@ impl Client {
             None => self.base.clone(),
         };
         let mut url = format!("{base}/environments/{id}/terminal?cols={cols}&rows={rows}");
+        if let Some(n) = since {
+            url.push_str(&format!("&since={n}"));
+        }
         if let Some(s) = session {
             url.push_str("&session=");
             url.push_str(s);
@@ -908,7 +934,12 @@ impl Client {
     pub fn events(&self, last: Option<&str>) -> Result<Events<impl BufRead + use<>>, Error> {
         use generated::ClientInfo;
         let (_, stream) = self.api.as_ref().map_err(|e| Error::Transport(e.clone()))?;
-        let mut req = stream.client().get(format!("{}/events", self.base));
+        // Compressed by a server that can: one gzip stream, flushed at
+        // each event.
+        let mut req = stream
+            .client()
+            .get(format!("{}/events", self.base))
+            .header("accept-encoding", "gzip");
         if let Some(id) = last {
             req = req.header("last-event-id", id);
         }
@@ -927,10 +958,27 @@ impl Client {
             }
             Ok(r)
         })?;
-        Ok(Events::new(BufReader::new(StreamReader {
+        let gzip = resp
+            .headers()
+            .get("content-encoding")
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
+        let meter = crate::netstats::meter(
+            &crate::store::place_id(&self.base),
+            "",
+            crate::netstats::Kind::Events,
+        );
+        meter.opened(false);
+        let raw = StreamReader {
             stream: Box::pin(resp.bytes_stream()),
             chunk: bytes::Bytes::new(),
-        })))
+            meter: Some(meter.clone()),
+        };
+        let read: Box<dyn Read + Send> = if gzip {
+            Box::new(flate2::read::GzDecoder::new(raw))
+        } else {
+            Box::new(raw)
+        };
+        Ok(Events::new(BufReader::new(Plain { read, meter })))
     }
 
     fn auth(&self) -> String {
@@ -1112,6 +1160,33 @@ struct StreamReader {
         Box<dyn futures_core::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + Sync>,
     >,
     chunk: bytes::Bytes,
+    /// What the body's bytes are counted into, as they came, and how the
+    /// stream ended.
+    meter: Option<std::sync::Arc<crate::netstats::Meter>>,
+}
+
+/// The event stream as it reads once inflated, counted as its messages'
+/// bytes before compression.
+struct Plain {
+    read: Box<dyn Read + Send>,
+    meter: std::sync::Arc<crate::netstats::Meter>,
+}
+
+impl Read for Plain {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.read.read(buf)?;
+        self.meter.received_plain(n);
+        Ok(n)
+    }
+}
+
+impl StreamReader {
+    /// The stream has ended, for why.
+    fn ended(&mut self, why: &str) {
+        if let Some(m) = self.meter.take() {
+            m.dropped(why);
+        }
+    }
 }
 
 impl Read for StreamReader {
@@ -1126,14 +1201,34 @@ impl Read for StreamReader {
             });
             match next {
                 Err(_) => {
+                    self.ended("the event stream timed out");
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "event stream timed out",
                     ));
                 }
-                Ok(None) => return Ok(0),
-                Ok(Some(Err(e))) => return Err(io::Error::other(e)),
-                Ok(Some(Ok(bytes))) => self.chunk = bytes,
+                Ok(None) => {
+                    self.ended("the server closed the event stream");
+                    return Ok(0);
+                }
+                Ok(Some(Err(e))) => {
+                    // reqwest says a body cut off is one it could not
+                    // decode.
+                    self.ended(if e.is_decode() || e.is_body() {
+                        "the connection was cut off"
+                    } else if e.is_timeout() {
+                        "the event stream timed out"
+                    } else {
+                        "the connection failed"
+                    });
+                    return Err(io::Error::other(e));
+                }
+                Ok(Some(Ok(bytes))) => {
+                    if let Some(m) = &self.meter {
+                        m.received(bytes.len());
+                    }
+                    self.chunk = bytes
+                }
             }
         }
         let n = buf.len().min(self.chunk.len());

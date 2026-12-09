@@ -19,7 +19,10 @@
 //! A connection that attaches is first sent the session's recent output, so
 //! a refreshed page shows what was there. That is a replay of bytes, not a
 //! picture of the screen: a full-screen program is also told the window
-//! changed, which makes it draw itself again.
+//! changed, which makes it draw itself again. A client attaching again,
+//! having read the output up to a point (`since`, counted in bytes from the
+//! session's start), is sent only what follows, when the session still has
+//! it, and draws it over what it shows.
 //!
 //! Live output is passed through untouched, so everything a terminal on the
 //! other end understands -- images, the kitty keyboard protocol, clipboard
@@ -104,6 +107,10 @@ pub struct Request {
     pub term_program: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub term_program_version: String,
+    /// For an attach to a session already running: where in its output
+    /// the client has read to, in bytes from the session's start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
 }
 
 /// What a new session's shell is told it runs in, TERM_PROGRAM and
@@ -155,6 +162,14 @@ pub struct Reply {
     /// typed into whatever reads the input by then.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub history: usize,
+    /// For an attach, where in the session's output, in bytes from its
+    /// start, the output that follows begins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<u64>,
+    /// For an attach asked `since`, whether what follows begins there: the
+    /// client carries on from what it shows rather than starting afresh.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub resumed: bool,
     /// For an attach, whether this connection holds the size.
     #[serde(default, skip_serializing_if = "is_false")]
     pub owner: bool,
@@ -259,10 +274,12 @@ impl Manager {
         };
         let id = s.next_client.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::channel::<Frame>(256);
-        let history = s.join(id, tx, req.cols, req.rows);
+        let (history, from, resumed) = s.join(id, tx, req.cols, req.rows, req.since);
         let reply = Reply {
             session: Some(s.describe()),
             history: history.len(),
+            from: Some(from),
+            resumed,
             owner: s.owns(id),
             ..Reply::default()
         };
@@ -354,6 +371,7 @@ impl Manager {
                 title: String::new(),
                 alt: false,
                 history: Vec::new(),
+                written: 0,
                 carry: Vec::new(),
                 clients: HashMap::new(),
                 owner: None,
@@ -444,6 +462,9 @@ struct State {
     title: String,
     alt: bool,
     history: Vec<u8>,
+    /// How much the session has written since it started: history is its
+    /// last bytes.
+    written: u64,
     /// The end of the previous output, so a sequence split across two
     /// reads is still recognised.
     carry: Vec<u8>,
@@ -472,21 +493,33 @@ impl Session {
         }
     }
 
-    /// Attaches a connection and returns the history to replay to it. Both
-    /// happen under the lock, so no output falls between the replay and the
-    /// live output, and none is sent twice. With nobody holding the size,
-    /// the connection takes it.
+    /// Attaches a connection and returns the history to replay to it,
+    /// where in the output that starts, and whether it starts at since,
+    /// the client having read that far. Both happen under the lock, so no
+    /// output falls between the replay and the live output, and none is
+    /// sent twice. With nobody holding the size, the connection takes it.
     ///
     /// A full-screen program is told to draw itself again: by the size
     /// changing, or otherwise by a signal, since the replay is a record of
     /// bytes, and a program that has been redrawing one corner of the
     /// screen for an hour cannot be rebuilt from the last two megabytes of
-    /// it.
-    fn join(&self, id: u64, tx: mpsc::Sender<Frame>, cols: u16, rows: u16) -> Vec<u8> {
+    /// it. A client carrying on from since has the screen already.
+    fn join(
+        &self,
+        id: u64,
+        tx: mpsc::Sender<Frame>,
+        cols: u16,
+        rows: u16,
+        since: Option<u64>,
+    ) -> (Vec<u8>, u64, bool) {
         let mut st = self.state();
+        let start = st.written - st.history.len() as u64;
+        let resumed = since.is_some_and(|n| (start..=st.written).contains(&n));
+        let from = since.filter(|_| resumed).unwrap_or(start);
+        let replay = st.history[(from - start) as usize..].to_vec();
         if st.ended {
             let _ = tx.try_send(Frame::exit());
-            return st.history.clone();
+            return (replay, from, resumed);
         }
         st.clients.insert(id, Client { tx, cols, rows });
         let mut changed = false;
@@ -494,11 +527,11 @@ impl Session {
             st.owner = Some(id);
             changed = self.set_size(&mut st, cols, rows);
         }
-        if !changed && st.alt {
+        if !changed && st.alt && !resumed {
             self.signal_foreground();
         }
         announce(&st);
-        st.history.clone()
+        (replay, from, resumed)
     }
 
     fn leave(&self, id: u64) {
@@ -624,6 +657,7 @@ impl Session {
     fn output(&self, p: &[u8]) {
         let mut st = self.state();
         track(&mut st, p);
+        st.written += p.len() as u64;
         st.history.extend_from_slice(p);
         if st.history.len() > HISTORY_BYTES {
             // Cut at a line's end, so the replay does not start halfway

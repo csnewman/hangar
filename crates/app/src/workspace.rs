@@ -115,6 +115,9 @@ pub struct Workspace {
     /// While Reconnecting, how long until the editor folder's connection
     /// is dialled again; none while it dials.
     retry_in: Option<Duration>,
+    /// What the state was before a stall, to go back to once the
+    /// connection is taken up again.
+    stalled_from: Option<State>,
     notices: async_channel::Sender<(String, Notice)>,
 }
 
@@ -147,6 +150,7 @@ impl Workspace {
             projects: vec![],
             lost: Default::default(),
             retry_in: None,
+            stalled_from: None,
             notices: tx,
         };
         w.primary = w.connect(PRIMARY, editor, cx);
@@ -268,8 +272,25 @@ impl Workspace {
                 self.retry_in = None;
                 cx.notify();
             }
+            // Being taken up again: shown, and nothing open is dropped.
+            Notice::Stalled { why, retry_in } if key == PRIMARY => {
+                if !matches!(self.state, State::Reconnecting(_)) {
+                    self.stalled_from = Some(self.state.clone());
+                }
+                self.state = State::Reconnecting(why);
+                self.retry_in = Some(retry_in);
+                cx.emit(Event::Projects);
+                cx.notify();
+            }
+            Notice::Resumed if key == PRIMARY => {
+                self.state = self.stalled_from.take().unwrap_or(State::Ready);
+                self.retry_in = None;
+                cx.emit(Event::Projects);
+                cx.notify();
+            }
             Notice::Lost { why, retry_in } => {
                 if key == PRIMARY {
+                    self.stalled_from = None;
                     self.state = State::Reconnecting(why);
                     self.retry_in = Some(retry_in);
                     cx.emit(Event::Projects);

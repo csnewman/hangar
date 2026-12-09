@@ -20,13 +20,19 @@ info:
     Terminals. GET /api/v1/environments/{id}/terminal is a WebSocket attached
     to one of the environment's terminal sessions: ?session= names one (the
     terminals list gives them), or a new one starts, in ?dir= if given, at
-    ?cols= and ?rows=. ?term= and ?term_version= name the terminal
+    ?cols= and ?rows=. Attaching again to a session whose output it had
+    read to ?since= (bytes from the session's start), a client is sent only
+    what followed, when the session still has it. ?term= and ?term_version= name the terminal
     emulator the client runs, which a new session's shell is told
     (TERM_PROGRAM and TERM_PROGRAM_VERSION) so programs use what it can
     do; without them it is told hangar. The first message from the server is the attach's
     reply as JSON text: {"session": {"id", "title", "created", "clients",
-    "cols", "rows"}, "history": N, "owner": bool, "service": {"protocol",
-    "build", "features"}}, or {"err": "..."}. After it every message is binary, one frame
+    "cols", "rows"}, "history": N, "from": N, "resumed": bool, "owner":
+    bool, "service": {"protocol", "build", "features"}}, or {"err":
+    "..."}. "from" is where in the session's output what follows begins,
+    and "resumed" says it is where ?since= asked, so the client carries on
+    from what it shows rather than clearing it; an older environment says
+    neither. After it every message is binary, one frame
     each: a type byte, then its payload. From the server: 'o' what the shell
     wrote (the first "history" bytes of it are recent output replayed,
     which a terminal must not answer), 's' the size (columns, rows and
@@ -70,6 +76,27 @@ info:
     desktop to serve. POST .../desktop/size sets the desktop's size. It is
     refused as the terminal is, and with 409 for an environment that has no
     desktop.
+
+
+    Wire. A client may ask for any of the sockets above to be carried by
+    Hangar's wire, sending the header "hangar-wire: 1" as it opens it. A
+    server that speaks it answers "hangar-wire: 1 TOKEN"; one that does not
+    answers without the header, and the socket is as described above. On
+    the wire every message is binary: a tag byte, then 'b' or 't' a binary
+    or text message as it is, 'B' or 'T' the same deflated (one raw deflate
+    stream each way for as long as the WebSocket lasts, each message
+    flushed and without the flush's last four bytes, as permessage-deflate
+    has it), 'c' the socket's end (a 16-bit code, then why), or 'a' how
+    many of the other side's messages have arrived (64-bit). Every tag but
+    'a' counts as a message, and each side keeps what it sends until the
+    other acknowledges it. When the WebSocket drops, the server keeps the
+    session for five minutes, what is behind it carrying on: GET
+    /api/v1/wire/{token} with "hangar-wire: 1 N", N the count of the
+    server's messages the client has, takes it up again, answered
+    "hangar-wire: 1 M", M the count of the client's the server has; each
+    then sends the other's next message onward, on fresh deflate streams.
+    It is refused with 404 once the session has ended, or for a count
+    behind what the client acknowledged.
 
 
     Lists. Every list is an object: items, a page of the list, and next,
@@ -1151,6 +1178,11 @@ paths:
         for each environment changed since, then the synced event, whose
         ids are every environment the user can reach: the client drops any
         other it has. An ID the server cannot read starts the stream afresh.
+
+
+        A client sending Accept-Encoding: gzip gets the stream as one gzip
+        stream (Content-Encoding: gzip), flushed at each event, so every
+        event can be read as soon as it comes.
 
 
         event: environment, data: an Environment.

@@ -14,6 +14,11 @@ use crate::workspace::{State, Workspace};
 /// How often the way is timed.
 pub const EVERY: Duration = Duration::from_secs(5);
 
+/// How long a ping may take before it counts as not answered: a stalled
+/// connection's ping comes back only once the stall ends, and its time says
+/// nothing of typing over it.
+pub const PATIENCE: Duration = Duration::from_secs(5);
+
 /// A time's rating, as the web UI's status bar has it: under 150 ms good,
 /// under 400 ms slow, else bad; with the signal icon it shows.
 pub fn rating(ms: f64) -> (Tone, &'static str) {
@@ -45,9 +50,11 @@ pub fn watch<V: 'static>(
             let ms = match code {
                 Some(code) => {
                     let start = Instant::now();
-                    code.call("ping", json!({}))
+                    let call = code.call("ping", json!({}));
+                    let limit = cx.background_executor().timer(PATIENCE);
+                    within(limit, call)
                         .await
-                        .ok()
+                        .and_then(Result::ok)
                         .map(|_| start.elapsed().as_secs_f64() * 1000.)
                 }
                 None => None,
@@ -58,4 +65,20 @@ pub fn watch<V: 'static>(
             cx.background_executor().timer(EVERY).await;
         }
     })
+}
+
+/// What f gives, unless limit ends first.
+async fn within<T>(limit: impl Future<Output = ()>, f: impl Future<Output = T>) -> Option<T> {
+    let mut f = std::pin::pin!(f);
+    let mut limit = std::pin::pin!(limit);
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(v) = f.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(v));
+        }
+        if limit.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }

@@ -70,6 +70,7 @@ fn a_session_attaches_talks_and_exits() {
             session: "s1".into(),
             title: "zsh".into(),
             history: 6,
+            resumed: false,
             owner: true,
         }
     );

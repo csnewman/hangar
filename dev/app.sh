@@ -12,7 +12,8 @@
 # Experimental or the Electron app.
 #
 # HANGAR_URL and HANGAR_TOKEN, when set, are passed on: a server place for
-# the one run, beside the places the app keeps.
+# the one run, beside the places the app keeps. So is HANGAR_WIRE: 0 has
+# the app speak plain WebSockets, to compare Hangar's wire with.
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd)
 app="$repo/out/Hangar Dev.app"
@@ -58,4 +59,5 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo/crates/app/Cargo.toml" | he
 set --
 [ -n "${HANGAR_URL:-}" ] && set -- "$@" --env "HANGAR_URL=$HANGAR_URL"
 [ -n "${HANGAR_TOKEN:-}" ] && set -- "$@" --env "HANGAR_TOKEN=$HANGAR_TOKEN"
+[ -n "${HANGAR_WIRE:-}" ] && set -- "$@" --env "HANGAR_WIRE=$HANGAR_WIRE"
 open -n "$app" "$@"

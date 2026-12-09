@@ -687,11 +687,13 @@ impl TerminalView {
                 session,
                 title,
                 history,
+                resumed,
                 owner,
             } => {
                 // Attached again, the session's past is replayed: drawn on
-                // a clean screen, not over what was shown.
-                if self.session.is_some() && self.state != State::Connecting {
+                // a clean screen, not over what was shown; unless what
+                // follows carries on from what is shown.
+                if self.session.is_some() && self.state != State::Connecting && !resumed {
                     self.screen = screen(self.emulator, self.cols, self.rows, &self.made);
                     self.screens += 1;
                     self.progress = None;
@@ -780,6 +782,7 @@ impl TerminalView {
                     *retry_in = None;
                 }
             }
+            Event::Resumed => self.state = State::Live,
             Event::Exited(code) => {
                 self.state = State::Exited(code);
                 self.conn = None;

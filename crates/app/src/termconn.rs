@@ -1,29 +1,34 @@
 //! A connection to one of an environment's terminal sessions: the client
 //! API's terminal WebSocket (api/client.yaml), on a thread
 //! of its own. A connection that drops, or stops answering (as one does
-//! across the machine's sleep), is dialled again to the same session, which
-//! runs on in the environment meanwhile.
+//! across the machine's sleep), is taken up again where it left off over
+//! Hangar's wire (crates/wire), what was typed meanwhile sent then; when
+//! that cannot be, it is dialled again to the same session, which runs on
+//! in the environment meanwhile, asking only for the output it has not
+//! read.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use tungstenite::Message;
 
 use crate::api::Client;
-use crate::ws::{ConnectError, Liveness};
+use crate::ws::{ConnectError, Message, Wire};
 
 /// What the session says.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// Attached: the session, and how many bytes of the output that follows
-    /// replay its recent past, which must not be answered. Attached again
-    /// after a reconnection, the past is replayed again.
+    /// replay its past, which must not be answered. Attached again after a
+    /// reconnection, the past is replayed again, from the start of what the
+    /// session keeps; or when resumed, only what was not read before,
+    /// following on from what is on the screen.
     Attached {
         session: String,
         title: String,
         history: usize,
+        resumed: bool,
         /// Whether this connection holds the size.
         owner: bool,
     },
@@ -42,6 +47,9 @@ pub enum Event {
     Reconnecting { why: String, retry_in: Duration },
     /// Dialling again, after Reconnecting.
     Redialling,
+    /// The connection was taken up again where it left off: nothing was
+    /// lost either way.
+    Resumed,
     /// The shell exited, with its status.
     Exited(i32),
     /// The session cannot be reached: the server refused it.
@@ -93,6 +101,14 @@ enum End {
     Lost { attached: bool, why: String },
 }
 
+/// Where the connection has read the session's output to: its session's
+/// position, when the agent says, plus what has come since.
+#[derive(Default)]
+struct Read {
+    session: Option<String>,
+    at: Option<u64>,
+}
+
 /// Attaches to an environment's terminal session, or starts a new one at
 /// cols by rows, telling events what it says until it ends or events
 /// returns false, and attaching again to the same session whenever the
@@ -123,7 +139,10 @@ pub fn attach_in(
 ) -> Connection {
     let (client, env) = (client.clone(), env.to_string());
     let dir = dir.map(str::to_string);
-    let mut session = session.map(str::to_string);
+    let mut read = Read {
+        session: session.map(str::to_string),
+        at: None,
+    };
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("terminal".into())
@@ -133,17 +152,30 @@ pub fn attach_in(
             loop {
                 // The folder is the new session's; attached again, it is
                 // the session's own.
-                let dir = dir.as_deref().filter(|_| session.is_none());
+                let dir = dir.as_deref().filter(|_| read.session.is_none());
                 let term = term.as_ref().map(|(n, v)| (n.as_str(), v.as_str()));
-                let (url, auth) =
-                    client.terminal_socket_in(&env, session.as_deref(), size.0, size.1, dir, term);
-                let why = match run(&url, &auth, &rx, &events, &mut session, &mut size) {
-                    Ok(End::Done) => return,
-                    Ok(End::Lost { attached, why }) => {
-                        if attached {
-                            wait = RETRY_FIRST;
+                let since = read
+                    .at
+                    .filter(|_| read.session.is_some() && crate::ws::wire_wanted());
+                let (url, auth) = client.terminal_socket_in(
+                    &env,
+                    read.session.as_deref(),
+                    size.0,
+                    size.1,
+                    dir,
+                    term,
+                    since,
+                );
+                let why = match Wire::connect(&url, &auth) {
+                    Ok(mut wire) => {
+                        match carry(&mut wire, &rx, &events, &mut read, &mut size, &mut wait) {
+                            Ok(None) => return,
+                            Ok(Some(why)) => why,
+                            Err(e) => {
+                                events(Event::Failed(e.to_string()));
+                                return;
+                            }
                         }
-                        why
                     }
                     Err(e) if e.passes() => e.to_string(),
                     Err(e) => {
@@ -157,7 +189,7 @@ pub fn attach_in(
                 }) {
                     return;
                 }
-                let woke = pause(wait, &rx, &mut size);
+                let woke = pause(wait, &rx, &mut size, None);
                 if woke == Woke::Closed || !events(Event::Redialling) {
                     return;
                 }
@@ -172,6 +204,71 @@ pub fn attach_in(
     Connection { tx }
 }
 
+/// Runs a connection, taking it up again over the wire each time it is
+/// lost while it can be: none once it has ended for good, or why it was
+/// lost when it cannot be taken up again.
+fn carry(
+    wire: &mut Wire,
+    rx: &Receiver<Command>,
+    events: &impl Fn(Event) -> bool,
+    read: &mut Read,
+    size: &mut (u16, u16),
+    wait: &mut Duration,
+) -> Result<Option<String>, ConnectError> {
+    let mut attached = false;
+    loop {
+        let why = match run(wire, rx, events, read, size, attached)? {
+            End::Done => return Ok(None),
+            End::Lost { attached: a, why } => {
+                attached = a;
+                if a {
+                    *wait = RETRY_FIRST;
+                }
+                why
+            }
+        };
+        if !wire.resumable() {
+            return Ok(Some(why));
+        }
+        // Taken up again, as often as it may be, until the server says
+        // the session is gone.
+        let mut why = why;
+        loop {
+            if !events(Event::Reconnecting {
+                why: why.clone(),
+                retry_in: *wait,
+            }) {
+                return Ok(None);
+            }
+            let woke = pause(*wait, rx, size, Some(wire));
+            if woke == Woke::Closed || !events(Event::Redialling) {
+                wire.close();
+                return Ok(None);
+            }
+            *wait = match woke {
+                Woke::Retry => RETRY_FIRST,
+                _ => (*wait * 2).min(RETRY_MAX),
+            };
+            match wire.resume() {
+                Ok(()) => {
+                    *wait = RETRY_FIRST;
+                    if !events(Event::Resumed) {
+                        wire.close();
+                        return Ok(None);
+                    }
+                    break;
+                }
+                Err(e) if wire.resumable() => why = e.to_string(),
+                // Gone: attached afresh, at once.
+                Err(_) => {
+                    *wait = RETRY_FIRST;
+                    return Ok(Some(why));
+                }
+            }
+        }
+    }
+}
+
 /// How a wait before dialling again ended.
 #[derive(PartialEq)]
 enum Woke {
@@ -181,21 +278,32 @@ enum Woke {
 }
 
 /// Waits before dialling again, keeping the size asked for, until the wait
-/// ends, Retry or the connection is closed; what is typed meanwhile is
-/// dropped, not sent late.
-fn pause(wait: Duration, rx: &Receiver<Command>, size: &mut (u16, u16)) -> Woke {
+/// ends, Retry or the connection is closed. What is typed meanwhile goes
+/// to wire, which sends it once it is taken up again; with no wire to take
+/// up, it is dropped, not sent late.
+fn pause(
+    wait: Duration,
+    rx: &Receiver<Command>,
+    size: &mut (u16, u16),
+    mut wire: Option<&mut Wire>,
+) -> Woke {
     let until = Instant::now() + wait;
     loop {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Woke::Elapsed;
         }
-        match rx.recv_timeout(left) {
-            Ok(Command::Resize(c, r) | Command::Prefer(c, r)) => *size = (c, r),
-            Ok(Command::Input(_)) => {}
+        let c = match rx.recv_timeout(left) {
             Ok(Command::Retry) => return Woke::Retry,
             Ok(Command::Close) | Err(RecvTimeoutError::Disconnected) => return Woke::Closed,
             Err(RecvTimeoutError::Timeout) => return Woke::Elapsed,
+            Ok(c) => c,
+        };
+        if let Command::Resize(c, r) | Command::Prefer(c, r) = c {
+            *size = (c, r);
+        }
+        if let Some(w) = wire.as_deref_mut() {
+            let _ = send(w, c, size);
         }
     }
 }
@@ -210,6 +318,12 @@ struct Reply {
     history: usize,
     #[serde(default)]
     owner: bool,
+    /// Where in the session's output what follows starts, from an agent
+    /// that says.
+    from: Option<u64>,
+    /// Whether what follows carries on from where the client had read to.
+    #[serde(default)]
+    resumed: bool,
 }
 
 #[derive(Deserialize)]
@@ -219,49 +333,38 @@ struct Attached {
     title: String,
 }
 
-/// One connection, until it ends; a connection that cannot be made is the
-/// Err.
+/// One connection, until it ends or is lost: attached says whether it has
+/// attached already, as one taken up again has; a refusal is the Err.
 fn run(
-    url: &str,
-    auth: &str,
+    wire: &mut Wire,
     rx: &Receiver<Command>,
     events: &impl Fn(Event) -> bool,
-    session: &mut Option<String>,
+    read: &mut Read,
     size: &mut (u16, u16),
+    mut attached: bool,
 ) -> Result<End, ConnectError> {
-    let mut ws = crate::ws::connect(url, auth)?;
-    let mut attached = false;
-    let mut live = Liveness::default();
     let lost = |attached: bool, why: String| Ok(End::Lost { attached, why });
     loop {
         // What is to be sent first, then what has come.
         loop {
-            let sent = match rx.try_recv() {
-                Ok(Command::Input(b)) => frame(&mut ws, b'i', &b),
-                Ok(Command::Resize(c, r)) => sized(&mut ws, b'r', (c, r), size),
-                Ok(Command::Prefer(c, r)) => sized(&mut ws, b'p', (c, r), size),
-                Ok(Command::Retry) => Ok(()),
+            let c = match rx.try_recv() {
+                Ok(Command::Retry) => continue,
                 Ok(Command::Close) | Err(TryRecvError::Disconnected) => {
-                    let _ = ws.close(None);
-                    let _ = ws.flush();
+                    wire.close();
                     return Ok(End::Done);
                 }
                 Err(TryRecvError::Empty) => break,
+                Ok(c) => c,
             };
-            if let Err(why) = sent {
+            if let Err(why) = send(wire, c, size) {
                 return lost(attached, why);
             }
         }
-        if let Err(why) = live.check(&mut ws) {
-            return lost(attached, why);
-        }
-        let _ = ws.flush();
-        let msg = match ws.read() {
-            Ok(m) => m,
-            Err(e) if crate::ws::idle(&e) => continue,
-            Err(e) => return lost(attached, crate::ws::lost(&e)),
+        let msg = match wire.read() {
+            Ok(Some(m)) => m,
+            Ok(None) => continue,
+            Err(why) => return lost(attached, why),
         };
-        live.heard();
         let event = match msg {
             Message::Text(t) => {
                 let r: Reply = match serde_json::from_str(&t) {
@@ -275,11 +378,16 @@ fn run(
                 match r.session {
                     Some(a) => {
                         attached = true;
-                        *session = Some(a.id.clone());
+                        if read.session.as_deref() != Some(a.id.as_str()) {
+                            read.at = None;
+                        }
+                        read.session = Some(a.id.clone());
+                        read.at = r.from;
                         Event::Attached {
                             session: a.id,
                             title: a.title,
                             history: r.history,
+                            resumed: r.resumed,
                             owner: r.owner,
                         }
                     }
@@ -289,7 +397,12 @@ fn run(
             Message::Binary(b) if !b.is_empty() => {
                 let p = &b[1..];
                 match b[0] {
-                    b'o' => Event::Output(p.to_vec()),
+                    b'o' => {
+                        if let Some(at) = read.at.as_mut() {
+                            *at += p.len() as u64;
+                        }
+                        Event::Output(p.to_vec())
+                    }
                     b's' if p.len() == 7 => Event::Size {
                         cols: u16::from_be_bytes([p[0], p[1]]),
                         rows: u16::from_be_bytes([p[2], p[3]]),
@@ -301,39 +414,47 @@ fn run(
                             .get(..4)
                             .map_or(0, |c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]));
                         events(Event::Exited(code));
+                        wire.close();
                         return Ok(End::Done);
                     }
                     _ => continue,
                 }
             }
-            Message::Close(_) => return lost(attached, "the server closed the connection".into()),
+            Message::Close(_, why) => {
+                let why = if why.is_empty() {
+                    "the server closed the connection".to_string()
+                } else {
+                    why
+                };
+                return lost(attached, why);
+            }
             _ => continue,
         };
         if !events(event) {
-            let _ = ws.close(None);
+            wire.close();
             return Ok(End::Done);
         }
     }
 }
 
-fn frame(ws: &mut crate::ws::Socket, typ: u8, payload: &[u8]) -> Result<(), String> {
+/// Sends a command as its frame; a size, to take (r) or as this window's
+/// (p), kept for the next dial.
+fn send(wire: &mut Wire, c: Command, size: &mut (u16, u16)) -> Result<(), String> {
+    let (typ, payload) = match c {
+        Command::Input(b) => (b'i', b),
+        Command::Resize(c, r) => (b'r', sized((c, r), size)),
+        Command::Prefer(c, r) => (b'p', sized((c, r), size)),
+        Command::Retry | Command::Close => return Ok(()),
+    };
     let mut b = Vec::with_capacity(payload.len() + 1);
     b.push(typ);
-    b.extend_from_slice(payload);
-    ws.write(Message::Binary(b.into()))
-        .map_err(|e| crate::ws::lost(&e))
+    b.extend_from_slice(&payload);
+    wire.send(Message::Binary(b))
 }
 
-/// Sends a size, to take (r) or as this window's (p), keeping it for the
-/// next dial.
-fn sized(
-    ws: &mut crate::ws::Socket,
-    typ: u8,
-    (c, r): (u16, u16),
-    size: &mut (u16, u16),
-) -> Result<(), String> {
+fn sized((c, r): (u16, u16), size: &mut (u16, u16)) -> Vec<u8> {
     *size = (c, r);
     let mut p = c.to_be_bytes().to_vec();
     p.extend_from_slice(&r.to_be_bytes());
-    frame(ws, typ, &p)
+    p
 }

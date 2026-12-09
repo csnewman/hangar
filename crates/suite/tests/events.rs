@@ -168,3 +168,49 @@ async fn the_event_stream_resumes() {
     let first = fresh.next().await.expect("an environment");
     assert_eq!(first.kind, "environment");
 }
+
+/// Asked for gzip, the stream comes as one gzip stream flushed at each
+/// event: every event readable as soon as it is sent.
+#[tokio::test]
+async fn the_event_stream_comes_compressed_when_asked() {
+    use std::io::Read;
+    let Some(s) = Server::start() else { return };
+    let admin = s.admin().await;
+    let token = s.token(&admin, "events").await;
+    let t = admin
+        .create_template(&body(machine("Suite machine", "private")))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = admin
+        .create_environment(&body(json!({ "template_id": t.id, "name": "first" })))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut resp = s
+        .http()
+        .get(format!("{}/api/v1/events", s.url()))
+        .bearer_auth(&token)
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .expect("the stream");
+    assert_eq!(resp.headers()["content-encoding"], "gzip");
+    // Gathered until what has come inflates to the synced event, with
+    // nothing more sent meanwhile.
+    let mut raw = Vec::new();
+    let text = loop {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(10), resp.chunk())
+            .await
+            .expect("a chunk in time")
+            .expect("the stream")
+            .expect("more of it");
+        raw.extend_from_slice(&chunk);
+        let mut text = String::new();
+        let _ = flate2::read::GzDecoder::new(raw.as_slice()).read_to_string(&mut text);
+        if text.contains("event: synced") {
+            break text;
+        }
+    };
+    assert!(text.contains(&first.id), "{text}");
+}
