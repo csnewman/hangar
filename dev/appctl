@@ -90,7 +90,10 @@ def main(argv):
     elif cmd == "keys":
         req["keys"] = " ".join(args)
     elif cmd == "type":
-        req["text"] = " ".join(args).encode().decode("unicode_escape")
+        # Escapes such as \n are read; text beyond ASCII is kept as it is.
+        req["text"] = (
+            " ".join(args).encode("latin-1", "backslashreplace").decode("unicode_escape")
+        )
     elif cmd == "screenshot":
         req["path"] = os.path.abspath(args[0])
     elif cmd == "bench":
