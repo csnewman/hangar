@@ -30,6 +30,8 @@ pub enum Page {
     Editor,
     Terminal,
     Notifications,
+    /// Low Data Mode.
+    Network,
     Places,
     /// Which of the person's places are linked, and Link Places.
     Linked,
@@ -90,12 +92,13 @@ impl Page {
         }
     }
 
-    pub const APP: [Page; 6] = [
+    pub const APP: [Page; 7] = [
         Page::Appearance,
         Page::Keymap,
         Page::Editor,
         Page::Terminal,
         Page::Notifications,
+        Page::Network,
         Page::Places,
     ];
 
@@ -106,6 +109,7 @@ impl Page {
             Page::Editor => "Editor",
             Page::Terminal => "Terminal",
             Page::Notifications => "Notifications",
+            Page::Network => "Network",
             Page::Places => "Places",
             Page::Linked => "Linked Places",
             Page::SyncTemplates => "Templates",
@@ -179,6 +183,18 @@ impl Page {
             Page::Notifications => &[
                 "sound", "badge", "dock", "system", "agent", "asks", "finishes", "fails", "ready",
                 "sign in", "image", "quiet",
+            ],
+            Page::Network => &[
+                "low data",
+                "data",
+                "hotspot",
+                "cellular",
+                "metered",
+                "bandwidth",
+                "connection",
+                "jpeg",
+                "desktop",
+                "latency",
             ],
             Page::Places => &[
                 "server",
@@ -1003,6 +1019,7 @@ impl SettingsView {
             Page::Editor => self.editor(p, cx).into_any_element(),
             Page::Terminal => self.terminal(p, cx).into_any_element(),
             Page::Notifications => self.notifications(p, cx).into_any_element(),
+            Page::Network => self.network(p, cx).into_any_element(),
             Page::Places => self.places_page(p, cx).into_any_element(),
             Page::Linked => self.linked(cx).into_any_element(),
             Page::Packs => self.sync_packs(cx).into_any_element(),
@@ -1051,6 +1068,91 @@ impl SettingsView {
                 ),
             )
             .child(note("System follows the macOS appearance setting.", p))
+    }
+
+    fn network(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::settings::LowData;
+        let choice = self.draft.low_data;
+        let seg =
+            |id: &'static str, label: &'static str, value: LowData, cx: &mut Context<Self>| {
+                let on = choice == value;
+                div()
+                    .id(id)
+                    .px(px(12.))
+                    .py(px(3.))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(p.accent).text_color(p.on_accent))
+                    .when(!on, |d| d.hover(|s| s.bg(p.surface_2)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.draft.low_data = value;
+                        cx.notify();
+                    }))
+            };
+        let why = crate::lowdata::decide(choice, crate::netpath::path());
+        let bullet = |text: &'static str| {
+            h_flex()
+                .items_start()
+                .gap(px(8.))
+                .max_w(px(560.))
+                .text_size(px(11.5))
+                .child("•")
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        v_flex()
+            .gap(px(10.))
+            .child(section("Low Data Mode", p))
+            .child(
+                field("Use", p).child(
+                    v_flex()
+                        .items_start()
+                        .gap(px(4.))
+                        .child(
+                            h_flex()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .overflow_hidden()
+                                .child(seg("low-data-auto", "Automatic", LowData::Automatic, cx))
+                                .child(seg("low-data-on", "On", LowData::On, cx))
+                                .child(seg("low-data-off", "Off", LowData::Off, cx)),
+                        )
+                        .child(note(
+                            "Automatic is on while macOS's Low Data Mode is on for the network, \
+                             or while this Mac is on Personal Hotspot or cellular.",
+                            p,
+                        )),
+                ),
+            )
+            .child(
+                field("Now", p).child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(div().size(px(7.)).rounded_full().bg(if why.is_some() {
+                            p.busy
+                        } else {
+                            p.idle
+                        }))
+                        .child(crate::lowdata::describe(why, choice)),
+                ),
+            )
+            .child(section("While on", p))
+            .child(
+                v_flex()
+                    .gap(px(3.))
+                    .child(bullet(
+                        "Terminals not on screen for 30 seconds pause, and catch up with what \
+                         they missed when shown. Bells and notifications from their programs \
+                         meanwhile are not shown; agents' status is.",
+                    ))
+                    .child(bullet(
+                        "The desktop is sent as JPEG, at most five frames a second.",
+                    ))
+                    .child(bullet(
+                        "Latency is timed every 30 seconds, and not while Hangar is in the \
+                         background. Open panels read what they show every 10 seconds.",
+                    )),
+            )
     }
 
     fn editor(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {

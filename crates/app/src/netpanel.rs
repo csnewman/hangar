@@ -2,7 +2,8 @@
 //! the connection's details: its latency over the last minutes, what its
 //! connections carry each second and have carried since the app started,
 //! compressed and not, by kind, and how often they dropped and were taken
-//! up again (netstats).
+//! up again (netstats). Low Data Mode is marked beside the latency, and
+//! chosen at the top of the details (lowdata).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant, SystemTime};
@@ -20,7 +21,8 @@ use crate::model::Tone;
 use crate::netstats::{self, Counts, Kind};
 use crate::palette::{self, Palette};
 
-/// How many latencies are kept: two minutes of them, at latency::EVERY.
+/// How many latencies are kept: two minutes of them at latency::EVERY,
+/// twelve in Low Data Mode.
 const KEPT: usize = 24;
 
 /// How often the open details are read again, and how far back a rate
@@ -105,6 +107,18 @@ impl Render for NetChip {
         let color = crate::ui::tone(tone, &p);
         let me = cx.entity().downgrade();
         let panel = self.panel.clone();
+        let low = crate::lowdata::on().then(|| {
+            div()
+                .px(px(4.))
+                .rounded(px(3.))
+                .border_1()
+                .border_color(p.accent)
+                .text_color(p.accent)
+                .text_size(px(9.5))
+                .line_height(px(13.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child("Low Data")
+        });
         Popover::new("net-chip")
             .anchor(gpui::Anchor::BottomRight)
             .open(panel.is_some())
@@ -117,12 +131,14 @@ impl Render for NetChip {
                     .xsmall()
                     .selected(panel.is_some())
                     .debug_selector(|| "net-chip".into())
-                    .icon(
+                    .children(low)
+                    .child(
                         gpui_component::Icon::empty()
                             .path(crate::assets::icon(icon))
-                            .text_color(color),
+                            .text_color(color)
+                            .xsmall(),
                     )
-                    .label(text)
+                    .child(text)
                     .text_size(px(11.))
                     .text_color(color)
                     .tooltip("Connection details"),
@@ -303,6 +319,7 @@ impl Render for NetPanel {
             .child(
                 v_flex()
                     .px(px(4.))
+                    .child(low_data(&p, cx))
                     .child(latency(&self.history, &p))
                     .child(traffic(&total, self.rates(), &p))
                     .child(kinds(&self.counts, &p))
@@ -329,6 +346,49 @@ fn section(title: &str, p: &Palette) -> gpui::Div {
         .text_size(px(10.5))
         .text_color(p.muted)
         .child(title.to_uppercase())
+}
+
+/// Low Data Mode: Automatic, On or Off, and whether it is on and why.
+fn low_data(p: &Palette, cx: &mut Context<NetPanel>) -> impl IntoElement {
+    use crate::settings::{LowData, Settings};
+    let chosen = crate::lowdata::choice();
+    let seg = |id: &'static str, label: &'static str, value: LowData| {
+        let on = chosen == value;
+        div()
+            .id(id)
+            .px(px(8.))
+            .text_size(px(11.))
+            .cursor_pointer()
+            .when(on, |d| d.bg(p.accent).text_color(p.on_accent))
+            .when(!on, |d| d.text_color(p.muted).hover(|s| s.bg(p.surface_2)))
+            .child(label)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                Settings::update(cx, |v| v.low_data = value);
+                cx.notify();
+            }))
+    };
+    v_flex()
+        .child(
+            h_flex()
+                .mt(px(4.))
+                .gap(px(8.))
+                .child(section("Low Data Mode", p))
+                .child(div().flex_1())
+                .child(
+                    h_flex()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .overflow_hidden()
+                        .child(seg("low-data-auto", "Automatic", LowData::Automatic))
+                        .child(seg("low-data-on", "On", LowData::On))
+                        .child(seg("low-data-off", "Off", LowData::Off)),
+                ),
+        )
+        .child(note(
+            crate::lowdata::describe(crate::lowdata::why(), chosen).to_string(),
+            p,
+        ))
 }
 
 /// How tall a latency's bar is, of height: on a log scale, so the usual
@@ -393,7 +453,10 @@ fn latency(history: &VecDeque<Option<f64>>, p: &Palette) -> impl IntoElement {
                 .mt(px(2.))
                 .text_size(px(10.))
                 .text_color(p.muted)
-                .child("2 min ago")
+                .child(format!(
+                    "{} min ago",
+                    KEPT as u64 * crate::latency::every().as_secs() / 60
+                ))
                 .child(div().flex_1())
                 .child("Now"),
         )
@@ -481,10 +544,12 @@ fn kinds(counts: &[(Kind, Counts)], p: &Palette) -> impl IntoElement {
                 div()
                     .text_size(px(11.))
                     .text_color(p.muted)
-                    .child(match c.open {
-                        0 if c.opened == 0 => "Not open".to_string(),
-                        0 => "Closed".to_string(),
-                        n => format!("{n} open"),
+                    .child(match (c.open, c.paused) {
+                        (_, 1..) if *k == Kind::Desktop => "Not shown".to_string(),
+                        (0, 0) if c.opened == 0 => "Not open".to_string(),
+                        (0, 0) => "Closed".to_string(),
+                        (n, 0) => format!("{n} open"),
+                        (n, m) => format!("{n} open · {m} paused"),
                     }),
             );
             if c.opened == 0 {

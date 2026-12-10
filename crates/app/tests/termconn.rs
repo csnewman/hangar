@@ -285,3 +285,92 @@ fn a_server_that_never_answers_is_given_up() {
         e => panic!("{e:?}"),
     }
 }
+
+/// Paused, the connection closes its socket, leaving the session; told to
+/// carry on, it dials again asking for the output from where it had read,
+/// and what comes carries on from the screen it has.
+#[test]
+// tungstenite's handshake callback returns its own large error type.
+#[allow(clippy::result_large_err)]
+fn a_paused_terminal_closes_and_dials_again_for_what_it_missed() {
+    let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", ln.local_addr().unwrap());
+    let (heard_tx, heard_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let replies = [
+            r#"{"session":{"id":"s1","title":"zsh","created":"2026-11-07T10:00:00Z","clients":1,"cols":80,"rows":24},"history":0,"from":100}"#,
+            r#"{"session":{"id":"s1","title":"zsh","created":"2026-11-07T10:00:00Z","clients":1,"cols":80,"rows":24},"history":4,"from":108,"resumed":true}"#,
+        ];
+        for (i, reply) in replies.into_iter().enumerate() {
+            let (tcp, _) = ln.accept().unwrap();
+            let mut path = String::new();
+            let mut ws = tungstenite::accept_hdr(
+                tcp,
+                |req: &tungstenite::handshake::server::Request, resp| {
+                    path = req.uri().to_string();
+                    Ok(resp)
+                },
+            )
+            .unwrap();
+            heard_tx.send(path).unwrap();
+            ws.send(Message::text(reply)).unwrap();
+            if i == 0 {
+                ws.send(Message::binary(b"oprompt$".to_vec())).unwrap();
+                // The client closes it, as it pauses.
+                loop {
+                    match ws.read() {
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                heard_tx.send("closed".into()).unwrap();
+            } else {
+                ws.send(Message::binary(b"o ls\n".to_vec())).unwrap();
+                let _ = ws.read();
+            }
+        }
+    });
+    let (tx, rx) = mpsc::channel();
+    let conn = termconn::attach(
+        &Client::new(&url, "hgr_t"),
+        "env1",
+        None,
+        80,
+        24,
+        move |e| tx.send(e).is_ok(),
+    );
+    let next = || rx.recv_timeout(Duration::from_secs(5)).expect("an event");
+    let heard = || heard_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let meter =
+        hangar_app::netstats::meter_for(&format!("{url}/api/v1/environments/env1/terminal"))
+            .unwrap();
+    assert_eq!(
+        heard(),
+        "/api/v1/environments/env1/terminal?cols=80&rows=24"
+    );
+    assert!(matches!(next(), Event::Attached { resumed: false, .. }));
+    assert_eq!(next(), Event::Output(b"prompt$".to_vec()));
+    conn.send(Command::Pause);
+    assert_eq!(next(), Event::Paused);
+    assert_eq!(heard(), "closed");
+    assert_eq!(meter.read().paused, 1);
+    // What is typed while paused goes nowhere; the size is kept.
+    conn.send(Command::Input(b"x".to_vec()));
+    conn.send(Command::Resize(100, 30));
+    conn.send(Command::Unpause);
+    assert_eq!(next(), Event::Redialling);
+    assert_eq!(
+        heard(),
+        "/api/v1/environments/env1/terminal?cols=100&rows=30&since=107&session=s1"
+    );
+    assert!(matches!(
+        next(),
+        Event::Attached {
+            history: 4,
+            resumed: true,
+            ..
+        }
+    ));
+    assert_eq!(next(), Event::Output(b" ls\n".to_vec()));
+    assert_eq!(meter.read().paused, 0);
+}

@@ -1,7 +1,7 @@
 //! What the app's connections to each environment have carried since it
 //! started: bytes each way on the network (TLS and all) and as the
 //! messages were before compression, sockets opened, dropped and taken up
-//! again, and the last drop's reason. The sockets count (ws.rs, the event
+//! again, paused, and the last drop's reason. The sockets count (ws.rs, the event
 //! stream in api.rs); the status bar's connection details read them.
 
 use std::collections::HashMap;
@@ -45,6 +45,7 @@ pub struct Meter {
     resumed: AtomicU64,
     dropped: AtomicU64,
     open: AtomicI64,
+    paused: AtomicI64,
     wire: AtomicBool,
     last_drop: Mutex<Option<(SystemTime, String)>>,
 }
@@ -92,6 +93,13 @@ impl Meter {
         self.open.fetch_sub(1, Ordering::Relaxed);
     }
 
+    /// A connection paused, or carrying on, for Low Data Mode: a terminal
+    /// out of sight with its socket closed, the desktop sent no frames.
+    pub fn paused(&self, paused: bool) {
+        self.paused
+            .fetch_add(if paused { 1 } else { -1 }, Ordering::Relaxed);
+    }
+
     pub fn read(&self) -> Counts {
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         Counts {
@@ -103,6 +111,7 @@ impl Meter {
             resumed: get(&self.resumed),
             dropped: get(&self.dropped),
             open: self.open.load(Ordering::Relaxed).max(0) as u64,
+            paused: self.paused.load(Ordering::Relaxed).max(0) as u64,
             wire: self.wire.load(Ordering::Relaxed),
             last_drop: self.last_drop.lock().unwrap().clone(),
         }
@@ -124,6 +133,8 @@ pub struct Counts {
     pub dropped: u64,
     /// Sockets up at the moment the counts were read.
     pub open: u64,
+    /// Connections paused at that moment.
+    pub paused: u64,
     /// Whether the last socket opened speaks Hangar's wire.
     pub wire: bool,
     pub last_drop: Option<(SystemTime, String)>,
@@ -140,6 +151,7 @@ impl Counts {
         self.resumed += o.resumed;
         self.dropped += o.dropped;
         self.open += o.open;
+        self.paused += o.paused;
         self.wire |= o.wire;
         if o.last_drop.as_ref().map(|d| d.0) > self.last_drop.as_ref().map(|d| d.0) {
             self.last_drop = o.last_drop.clone();

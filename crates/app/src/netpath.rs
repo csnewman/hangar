@@ -1,19 +1,38 @@
 //! Whether this Mac's network costs its owner: expensive (Personal
 //! Hotspot, cellular) or constrained (Low Data Mode), as Network.framework's
 //! path monitor says. Relaying through the app pauses while it does, unless
-//! the person says otherwise.
+//! the person says otherwise, and the app's Low Data Mode follows it.
 
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-static EXPENSIVE: AtomicBool = AtomicBool::new(false);
+static METERED: AtomicBool = AtomicBool::new(false);
+static CONSTRAINED: AtomicBool = AtomicBool::new(false);
 static START: Once = Once::new();
 
-/// Whether the network is expensive or constrained now. The first call
-/// starts watching it; until the monitor first answers, it is not.
-pub fn expensive() -> bool {
+/// What the network costs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Path {
+    /// Paid by the byte, or limited: Personal Hotspot, cellular.
+    pub metered: bool,
+    /// macOS's Low Data Mode is on for it.
+    pub constrained: bool,
+}
+
+/// The network as it is at the moment. The first call starts watching it;
+/// until the monitor first answers, it costs nothing.
+pub fn path() -> Path {
     START.call_once(watch);
-    EXPENSIVE.load(Ordering::Relaxed)
+    Path {
+        metered: METERED.load(Ordering::Relaxed),
+        constrained: CONSTRAINED.load(Ordering::Relaxed),
+    }
+}
+
+/// Whether the network is expensive or constrained.
+pub fn expensive() -> bool {
+    let p = path();
+    p.metered || p.constrained
 }
 
 #[cfg(target_os = "macos")]
@@ -70,8 +89,10 @@ mod mac {
 
     extern "C" fn update(_: *const Block, path: NwPath) {
         // SAFETY: the monitor hands the handler a live path.
-        let costly = unsafe { nw_path_is_expensive(path) || nw_path_is_constrained(path) };
-        super::EXPENSIVE.store(costly, Ordering::Relaxed);
+        let (metered, constrained) =
+            unsafe { (nw_path_is_expensive(path), nw_path_is_constrained(path)) };
+        super::METERED.store(metered, Ordering::Relaxed);
+        super::CONSTRAINED.store(constrained, Ordering::Relaxed);
     }
 
     static DESCRIPTOR: Descriptor = Descriptor {

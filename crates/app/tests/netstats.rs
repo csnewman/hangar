@@ -51,12 +51,16 @@ fn counts_add_up_keeping_the_latest_drop() {
     b.opened(true);
     b.dropped("second");
     b.closed();
+    b.paused(true);
+    a.paused(true);
+    a.paused(false);
     let mut t = Counts::default();
     for (_, c) in netstats::environment("p", "add") {
         t.add(&c);
     }
     assert_eq!((t.opened, t.dropped), (2, 2));
     assert_eq!(t.open, 0);
+    assert_eq!(t.paused, 1);
     assert!(t.wire);
     assert_eq!(t.last_drop.unwrap().1, "second");
 }

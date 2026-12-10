@@ -34,6 +34,7 @@ fn main() {
                 hangar_app::store::Dirs::user().map(|d| d.settings_file()),
                 cx,
             );
+            hangar_app::lowdata::watch(cx);
             let places = places::from_env(cx);
             hangar_app::wake::watch(places.clone(), cx);
             hangar_app::relay::watch(places.clone(), cx);

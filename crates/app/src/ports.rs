@@ -100,7 +100,8 @@ pub fn host_url(server: &str, label: Option<&str>, short: &str, suffix: &str) ->
     format!("{scheme}://{label}env{short}{suffix}/")
 }
 
-/// How often the ports are read while the window is shown.
+/// How often the ports are read while the window is shown; less often in
+/// Low Data Mode (lowdata::every).
 const POLL: Duration = Duration::from_secs(3);
 
 pub struct PortsView {
@@ -132,7 +133,9 @@ impl PortsView {
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             loop {
-                cx.background_executor().timer(POLL).await;
+                cx.background_executor()
+                    .timer(crate::lowdata::every(POLL))
+                    .await;
                 let alive = this.update(cx, |v, cx| {
                     if !v.paused {
                         v.read(cx)

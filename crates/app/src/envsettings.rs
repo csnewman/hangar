@@ -456,7 +456,9 @@ impl EnvSettingsView {
     fn watch(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(5)).await;
+                cx.background_executor()
+                    .timer(crate::lowdata::every(Duration::from_secs(5)))
+                    .await;
                 let Ok(Some((client, env))) = this.update(cx, |v, cx| {
                     let running = v.environment(cx).is_some_and(|e| e.phase == "running");
                     running

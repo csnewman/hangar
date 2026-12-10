@@ -46,6 +46,10 @@ pub struct DesktopView {
     asked: (u32, u32),
     sizing: u64,
     focus: FocusHandle,
+    /// Whether the desktop is shown, and whether Low Data Mode is on, as
+    /// the connection was last told.
+    shown: bool,
+    low: bool,
 }
 
 impl DesktopView {
@@ -64,6 +68,8 @@ impl DesktopView {
             asked: (0, 0),
             sizing: 0,
             focus: cx.focus_handle(),
+            shown: true,
+            low: false,
         };
         v.connect(cx);
         v
@@ -88,6 +94,9 @@ impl DesktopView {
             self.fb.clone(),
             move |e| tx.send_blocking(e).is_ok(),
         ));
+        self.low = crate::lowdata::on();
+        self.send(Command::LowData(self.low));
+        self.send(Command::Show(self.shown));
         cx.spawn(async move |this, cx| {
             while let Ok(e) = rx.recv().await {
                 // Frames that came meanwhile are drawn as one.
@@ -129,6 +138,21 @@ impl DesktopView {
     fn send(&self, c: Command) {
         if let Some(conn) = &self.conn {
             conn.send(c);
+        }
+    }
+
+    /// Whether the desktop is in front of the person, as its tab says every
+    /// few seconds: frames are asked for only while it is; and Low Data
+    /// Mode's coming and going.
+    pub fn in_sight(&mut self, shown: bool) {
+        if shown != self.shown {
+            self.shown = shown;
+            self.send(Command::Show(shown));
+        }
+        let low = crate::lowdata::on();
+        if low != self.low {
+            self.low = low;
+            self.send(Command::LowData(low));
         }
     }
 
@@ -310,6 +334,8 @@ impl Focusable for DesktopView {
 
 impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Drawn, it is in sight.
+        self.in_sight(true);
         let p = palette::of(cx);
         let picture = self.picture(window, cx);
         let (w, h) = {

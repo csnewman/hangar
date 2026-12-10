@@ -153,6 +153,11 @@ pub enum State {
     },
     Exited(i32),
     Failed(String),
+    /// Out of sight in Low Data Mode: the socket closed, the session
+    /// running on.
+    Paused,
+    /// Shown again after a pause: dialling for the output missed.
+    CatchingUp,
 }
 
 pub struct TerminalView {
@@ -167,6 +172,9 @@ pub struct TerminalView {
     conn: Option<Connection>,
     focus: FocusHandle,
     state: State,
+    /// Since when the terminal has been out of sight, as its tab last
+    /// said (in_sight).
+    hidden_since: Option<Instant>,
     /// The session's ID once attached, and its title.
     session: Option<String>,
     title: String,
@@ -345,6 +353,7 @@ impl TerminalView {
             conn: None,
             focus: cx.focus_handle(),
             state: State::Connecting,
+            hidden_since: None,
             session: session.map(str::to_string),
             title: String::new(),
             history: 0,
@@ -474,6 +483,37 @@ impl TerminalView {
 
     pub fn state(&self) -> &State {
         &self.state
+    }
+
+    /// Whether the terminal is in front of the person, as its tab says
+    /// every few seconds: out of sight for lowdata::PAUSE_AFTER in Low
+    /// Data Mode, it pauses; shown, or the mode off, it carries on.
+    pub fn in_sight(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if shown {
+            self.hidden_since = None;
+        }
+        let low = crate::lowdata::on();
+        match self.state {
+            State::Paused if shown || !low => self.unpause(cx),
+            State::Live if !shown && low && self.conn.is_some() => {
+                let since = *self.hidden_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= crate::lowdata::PAUSE_AFTER {
+                    self.send(Command::Pause);
+                }
+            }
+            _ if !shown => {
+                self.hidden_since.get_or_insert_with(Instant::now);
+            }
+            _ => {}
+        }
+    }
+
+    /// Dials again after a pause, for the output missed.
+    fn unpause(&mut self, cx: &mut Context<Self>) {
+        self.state = State::CatchingUp;
+        self.send(Command::Unpause);
+        cx.emit(Signal::Shown);
+        cx.notify();
     }
 
     pub fn sizing(&self) -> Option<Sizing> {
@@ -783,6 +823,7 @@ impl TerminalView {
                 }
             }
             Event::Resumed => self.state = State::Live,
+            Event::Paused => self.state = State::Paused,
             Event::Exited(code) => {
                 self.state = State::Exited(code);
                 self.conn = None;
@@ -1589,6 +1630,11 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::renderstats::count(crate::renderstats::TERMINAL);
         self.drawn = Instant::now();
+        // Drawn, it is in sight: a paused terminal catches up at once.
+        self.hidden_since = None;
+        if self.state == State::Paused {
+            self.unpause(cx);
+        }
         let p = palette::of(cx);
         let settings = Settings::get(cx);
         // What the settings make the screen with, given to the emulator as
@@ -1756,6 +1802,8 @@ impl Render for TerminalView {
                 why,
                 retry_in: None,
             } => Some(format!("Reconnecting: {why}. Connecting…")),
+            State::Paused => Some("Paused: Low Data Mode.".to_string()),
+            State::CatchingUp => Some("Catching up…".to_string()),
             State::Live => None,
         };
         let reconnecting = matches!(self.state, State::Reconnecting { .. });

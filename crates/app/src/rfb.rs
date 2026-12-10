@@ -2,12 +2,15 @@
 //! client API's desktop WebSocket (api/client.yaml) on a
 //! thread of its own. The guest's wayvnc asks no password: reaching the
 //! socket is the permission. Pixels come as Raw, CopyRect or ZRLE into one
-//! framebuffer, BGRA as the window draws it; the desktop's size changing
-//! comes as DesktopSize. Pointer and key events and the clipboard go back.
+//! framebuffer, BGRA as the window draws it, or in Low Data Mode as Tight,
+//! JPEG mostly, a few frames a second at most; the desktop's size changing
+//! comes as DesktopSize. Frames are asked for only while the desktop is
+//! shown. Pointer and key events and the clipboard go back.
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use crate::ws::Message;
 
@@ -95,6 +98,11 @@ pub enum Command {
     },
     /// Text for the desktop's clipboard.
     Paste(String),
+    /// Whether the desktop is shown: frames are asked for only while it is.
+    Show(bool),
+    /// Whether Low Data Mode is on: frames as Tight's JPEG, a few a second
+    /// at most.
+    LowData(bool),
     Close,
 }
 
@@ -135,12 +143,35 @@ impl Drop for Connection {
 }
 
 /// The socket's bytes as a stream, read a message at a time; what the
-/// window asks is sent while waiting for more.
+/// window asks is sent while waiting for more, and the next frame asked
+/// for once it may be.
 struct Wire<'a> {
     ws: crate::ws::Wire,
     buf: Vec<u8>,
     at: usize,
     rx: &'a Receiver<Command>,
+    fb: &'a Mutex<Framebuffer>,
+    /// Whether the session has begun: encodings and frames may be asked.
+    ready: bool,
+    /// Whether the desktop is shown, and whether a frame is owed it once it
+    /// is: incremental, or the whole desktop.
+    shown: bool,
+    owed: Option<bool>,
+    /// Whether Low Data Mode is on, and whether the encodings sent say so.
+    low: bool,
+    low_sent: bool,
+    /// When a frame was last asked for.
+    asked_at: Option<Instant>,
+}
+
+impl Drop for Wire<'_> {
+    fn drop(&mut self) {
+        if !self.shown
+            && let Some(m) = self.ws.meter()
+        {
+            m.paused(false);
+        }
+    }
 }
 
 /// How the wire's reading ended, short of an error: the window closed it.
@@ -174,6 +205,19 @@ impl Wire<'_> {
                     b.extend(latin);
                     b
                 }
+                Ok(Command::Show(shown)) => {
+                    if shown != self.shown
+                        && let Some(m) = self.ws.meter()
+                    {
+                        m.paused(!shown);
+                    }
+                    self.shown = shown;
+                    continue;
+                }
+                Ok(Command::LowData(low)) => {
+                    self.low = low;
+                    continue;
+                }
                 Ok(Command::Close) | Err(TryRecvError::Disconnected) => {
                     self.ws.close();
                     return Err(CLOSED.into());
@@ -183,6 +227,46 @@ impl Wire<'_> {
             if let Err(why) = self.write(&msg) {
                 self.recover(why)?;
             }
+        }
+        self.due()
+    }
+
+    /// Sends the encodings again if the mode changed, and asks for the
+    /// frame owed once the desktop is shown and, in Low Data Mode, the
+    /// last was asked long enough ago.
+    fn due(&mut self) -> Result<(), String> {
+        if !self.ready {
+            return Ok(());
+        }
+        if self.low != self.low_sent {
+            self.low_sent = self.low;
+            let enc = encodings(self.low);
+            if let Err(why) = self.write(&enc) {
+                self.recover(why)?;
+            }
+        }
+        let gap = if self.low {
+            crate::lowdata::FRAME_EVERY
+        } else {
+            std::time::Duration::ZERO
+        };
+        let Some(incremental) = self.owed else {
+            return Ok(());
+        };
+        if !self.shown || self.asked_at.is_some_and(|t| t.elapsed() < gap) {
+            return Ok(());
+        }
+        self.owed = None;
+        self.asked_at = Some(Instant::now());
+        let (width, height) = {
+            let f = self.fb.lock().unwrap();
+            (f.width as u16, f.height as u16)
+        };
+        let mut b = vec![3, u8::from(incremental), 0, 0, 0, 0];
+        b.extend(width.to_be_bytes());
+        b.extend(height.to_be_bytes());
+        if let Err(why) = self.write(&b) {
+            self.recover(why)?;
         }
         Ok(())
     }
@@ -278,8 +362,29 @@ impl Wire<'_> {
 }
 
 /// The encodings asked for, most wanted first: ZRLE, CopyRect, Raw, and
-/// DesktopSize (the desktop resized).
+/// DesktopSize (the desktop resized); in Low Data Mode, Tight first, and
+/// the JPEG quality it is to use.
 const ENCODINGS: [i32; 4] = [16, 1, 0, -223];
+const TIGHT: i32 = 7;
+const JPEG_QUALITY_0: i32 = -32;
+
+/// SetEncodings, for the mode.
+fn encodings(low: bool) -> Vec<u8> {
+    let mut list = Vec::new();
+    if low {
+        list.push(TIGHT);
+    }
+    list.extend(ENCODINGS);
+    if low {
+        list.push(JPEG_QUALITY_0 + i32::from(crate::lowdata::JPEG_QUALITY));
+    }
+    let mut enc = vec![2, 0];
+    enc.extend((list.len() as u16).to_be_bytes());
+    for e in list {
+        enc.extend(e.to_be_bytes());
+    }
+    enc
+}
 
 fn run(
     url: &str,
@@ -294,6 +399,13 @@ fn run(
         buf: Vec::new(),
         at: 0,
         rx,
+        fb,
+        ready: false,
+        shown: true,
+        owed: None,
+        low: false,
+        low_sent: false,
+        asked_at: None,
     };
     let closed = |e: String| if e == CLOSED { Ok(()) } else { Err(e) };
     match session(&mut w, fb, events) {
@@ -340,12 +452,11 @@ fn session(
     format.extend(255u16.to_be_bytes());
     format.extend([16, 8, 0, 0, 0, 0]);
     w.write(&format)?;
-    let mut enc = vec![2, 0];
-    enc.extend((ENCODINGS.len() as u16).to_be_bytes());
-    for e in ENCODINGS {
-        enc.extend(e.to_be_bytes());
-    }
-    w.write(&enc)?;
+    // Commands sent before the session began (whether it is shown, the
+    // mode) are taken first, so the encodings say the mode from the start.
+    w.commands()?;
+    w.low_sent = w.low;
+    w.write(&encodings(w.low))?;
     fb.lock().unwrap().resize(width, height);
     if !events(Event::Ready {
         name,
@@ -355,20 +466,24 @@ fn session(
         return Ok(());
     }
     let mut zrle = flate2::Decompress::new(true);
-    request(w, false, fb)?;
+    let mut tight = Tight::default();
+    w.ready = true;
+    w.owed = Some(false);
+    w.due()?;
     loop {
         match w.u8()? {
             0 => {
                 w.take(1)?;
                 let rects = w.u16()?;
                 for _ in 0..rects {
-                    rect(w, fb, &mut zrle)?;
+                    rect(w, fb, &mut zrle, &mut tight)?;
                 }
                 fb.lock().unwrap().version += 1;
                 if !events(Event::Frame) {
                     return Ok(());
                 }
-                request(w, true, fb)?;
+                w.owed = Some(true);
+                w.due()?;
             }
             1 => {
                 w.take(3)?;
@@ -395,23 +510,12 @@ fn session(
     }
 }
 
-/// Asks for what has changed (or all of it) on the whole desktop.
-fn request(w: &mut Wire, incremental: bool, fb: &Mutex<Framebuffer>) -> Result<(), String> {
-    let (width, height) = {
-        let f = fb.lock().unwrap();
-        (f.width as u16, f.height as u16)
-    };
-    let mut b = vec![3, u8::from(incremental), 0, 0, 0, 0];
-    b.extend(width.to_be_bytes());
-    b.extend(height.to_be_bytes());
-    w.write(&b)
-}
-
 /// Reads one rectangle of an update into the framebuffer.
 fn rect(
     w: &mut Wire,
     fb: &Mutex<Framebuffer>,
     zrle: &mut flate2::Decompress,
+    tight: &mut Tight,
 ) -> Result<(), String> {
     let (x, y) = (w.u16()? as usize, w.u16()? as usize);
     let (rw, rh) = (w.u16()? as usize, w.u16()? as usize);
@@ -432,6 +536,10 @@ fn rect(
             let mut out = Vec::new();
             inflate(zrle, &data, &mut out)?;
             let px = zrle_tiles(&out, rw, rh)?;
+            fb.lock().unwrap().put(x, y, rw, rh, &px);
+        }
+        TIGHT => {
+            let px = tight.rect(w, rw, rh)?;
             fb.lock().unwrap().put(x, y, rw, rh, &px);
         }
         -223 => fb.lock().unwrap().resize(rw, rh),
@@ -589,6 +697,187 @@ impl Reader<'_> {
             }
         }
     }
+}
+
+/// Decodes Tight rectangles, keeping its four zlib streams from one to
+/// the next as the server keeps its own.
+#[derive(Default)]
+pub struct Tight {
+    streams: [Option<flate2::Decompress>; 4],
+}
+
+/// Where Tight's bytes come from: the socket, or a buffer (tests).
+pub trait Source {
+    fn take(&mut self, n: usize) -> Result<Vec<u8>, String>;
+}
+
+impl Source for Wire<'_> {
+    fn take(&mut self, n: usize) -> Result<Vec<u8>, String> {
+        Wire::take(self, n)
+    }
+}
+
+impl Source for &[u8] {
+    fn take(&mut self, n: usize) -> Result<Vec<u8>, String> {
+        if self.len() < n {
+            return Err("Tight data ended early".into());
+        }
+        let (a, b) = self.split_at(n);
+        *self = b;
+        Ok(a.to_vec())
+    }
+}
+
+impl Tight {
+    /// A rectangle as BGRA: one colour, JPEG, or pixels (three bytes, R G
+    /// B) through a filter (copy, a palette, a gradient), zlib-compressed
+    /// on one of the four streams unless under 12 bytes.
+    pub fn rect(
+        &mut self,
+        src: &mut impl Source,
+        width: usize,
+        height: usize,
+    ) -> Result<Vec<u8>, String> {
+        let ctl = src.take(1)?[0];
+        for (i, s) in self.streams.iter_mut().enumerate() {
+            if ctl & (1 << i) != 0 {
+                *s = None;
+            }
+        }
+        let n = width * height;
+        match ctl >> 4 {
+            8 => {
+                let c = src.take(3)?;
+                let mut out = Vec::with_capacity(n * 4);
+                for _ in 0..n {
+                    out.extend([c[2], c[1], c[0], 255]);
+                }
+                Ok(out)
+            }
+            9 => {
+                let len = compact(src)?;
+                let data = src.take(len)?;
+                let img = image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg)
+                    .map_err(|e| format!("a JPEG from the desktop: {e}"))?
+                    .to_rgb8();
+                if (img.width() as usize, img.height() as usize) != (width, height) {
+                    return Err("a JPEG from the desktop is not its rectangle's size".into());
+                }
+                let mut out = Vec::with_capacity(n * 4);
+                for p in img.pixels() {
+                    out.extend([p[2], p[1], p[0], 255]);
+                }
+                Ok(out)
+            }
+            t if t & 8 == 0 => {
+                let stream = (t & 3) as usize;
+                let filter = if t & 4 != 0 { src.take(1)?[0] } else { 0 };
+                match filter {
+                    0 => {
+                        let data = self.data(src, stream, n * 3)?;
+                        Ok(data
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .flat_map(|c| [c[2], c[1], c[0], 255])
+                            .collect())
+                    }
+                    1 => {
+                        let colours = src.take(1)?[0] as usize + 1;
+                        let palette = src.take(colours * 3)?;
+                        let row = if colours == 2 {
+                            width.div_ceil(8)
+                        } else {
+                            width
+                        };
+                        let data = self.data(src, stream, row * height)?;
+                        let mut out = Vec::with_capacity(n * 4);
+                        for y in 0..height {
+                            for x in 0..width {
+                                let i = if colours == 2 {
+                                    ((data[y * row + x / 8] >> (7 - x % 8)) & 1) as usize
+                                } else {
+                                    data[y * row + x] as usize
+                                };
+                                let c = palette
+                                    .get(i * 3..i * 3 + 3)
+                                    .ok_or("a Tight palette's index is past its colours")?;
+                                out.extend([c[2], c[1], c[0], 255]);
+                            }
+                        }
+                        Ok(out)
+                    }
+                    2 => {
+                        let data = self.data(src, stream, n * 3)?;
+                        Ok(gradient(&data, width, height))
+                    }
+                    f => Err(format!("unknown Tight filter from the desktop ({f})")),
+                }
+            }
+            t => Err(format!("unknown Tight compression from the desktop ({t})")),
+        }
+    }
+
+    /// A rectangle's data, size bytes once inflated.
+    fn data(
+        &mut self,
+        src: &mut impl Source,
+        stream: usize,
+        size: usize,
+    ) -> Result<Vec<u8>, String> {
+        if size < 12 {
+            return src.take(size);
+        }
+        let len = compact(src)?;
+        let data = src.take(len)?;
+        let z = self.streams[stream].get_or_insert_with(|| flate2::Decompress::new(true));
+        let mut out = Vec::with_capacity(size);
+        inflate(z, &data, &mut out)?;
+        if out.len() != size {
+            return Err("Tight data is not its rectangle's size".into());
+        }
+        Ok(out)
+    }
+}
+
+/// A length in one to three bytes, seven bits each, the least first.
+fn compact(src: &mut impl Source) -> Result<usize, String> {
+    let mut len = 0usize;
+    for i in 0..3 {
+        let b = src.take(1)?[0];
+        if i == 2 {
+            return Ok(len | (b as usize) << 14);
+        }
+        len |= ((b & 0x7f) as usize) << (7 * i);
+        if b & 0x80 == 0 {
+            break;
+        }
+    }
+    Ok(len)
+}
+
+/// Tight's gradient filter undone: each colour's part the difference from
+/// left plus above less above-left, kept within a byte.
+fn gradient(data: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut rgb = vec![0u8; width * height * 3];
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..3 {
+                let at = |x: usize, y: usize| rgb[(y * width + x) * 3 + c] as i32;
+                let left = if x > 0 { at(x - 1, y) } else { 0 };
+                let up = if y > 0 { at(x, y - 1) } else { 0 };
+                let corner = if x > 0 && y > 0 { at(x - 1, y - 1) } else { 0 };
+                let predicted = (left + up - corner).clamp(0, 255);
+                let i = (y * width + x) * 3 + c;
+                rgb[i] = (predicted as u8).wrapping_add(data[i]);
+            }
+        }
+    }
+    rgb.as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|c| [c[2], c[1], c[0], 255])
+        .collect()
 }
 
 /// The X keysym for a key the window gives, by its name or its character.

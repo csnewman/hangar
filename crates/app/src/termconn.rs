@@ -5,7 +5,8 @@
 //! Hangar's wire (crates/wire), what was typed meanwhile sent then; when
 //! that cannot be, it is dialled again to the same session, which runs on
 //! in the environment meanwhile, asking only for the output it has not
-//! read.
+//! read. Paused, out of sight in Low Data Mode, its socket is closed and
+//! the session runs on; carrying on dials again the same way.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
@@ -50,6 +51,8 @@ pub enum Event {
     /// The connection was taken up again where it left off: nothing was
     /// lost either way.
     Resumed,
+    /// Paused, as asked: the socket is closed until told to carry on.
+    Paused,
     /// The shell exited, with its status.
     Exited(i32),
     /// The session cannot be reached: the server refused it.
@@ -68,6 +71,11 @@ pub enum Command {
     /// Dial again now, rather than when the wait after a lost connection
     /// ends.
     Retry,
+    /// Close the socket, leaving the session running, until Unpause; what
+    /// is typed meanwhile is dropped.
+    Pause,
+    /// Dial again after Pause, for the output missed meanwhile.
+    Unpause,
     Close,
 }
 
@@ -99,6 +107,16 @@ enum End {
     Done,
     /// Lost, after it had attached or before: worth dialling again.
     Lost { attached: bool, why: String },
+    /// Closed here, to be dialled again when told to carry on.
+    Paused,
+}
+
+/// How carrying a connection ended.
+enum Carried {
+    Done,
+    /// Lost, and not to be taken up again: why.
+    Lost(String),
+    Paused,
 }
 
 /// Where the connection has read the session's output to: its session's
@@ -166,11 +184,19 @@ pub fn attach_in(
                     term,
                     since,
                 );
+                let meter = crate::netstats::meter_for(&url);
                 let why = match Wire::connect(&url, &auth) {
                     Ok(mut wire) => {
                         match carry(&mut wire, &rx, &events, &mut read, &mut size, &mut wait) {
-                            Ok(None) => return,
-                            Ok(Some(why)) => why,
+                            Ok(Carried::Done) => return,
+                            Ok(Carried::Lost(why)) => why,
+                            Ok(Carried::Paused) => {
+                                if !held(&rx, &events, &mut size, meter.as_deref()) {
+                                    return;
+                                }
+                                wait = RETRY_FIRST;
+                                continue;
+                            }
                             Err(e) => {
                                 events(Event::Failed(e.to_string()));
                                 return;
@@ -190,6 +216,13 @@ pub fn attach_in(
                     return;
                 }
                 let woke = pause(wait, &rx, &mut size, None);
+                if woke == Woke::Paused {
+                    if !held(&rx, &events, &mut size, meter.as_deref()) {
+                        return;
+                    }
+                    wait = RETRY_FIRST;
+                    continue;
+                }
                 if woke == Woke::Closed || !events(Event::Redialling) {
                     return;
                 }
@@ -204,9 +237,37 @@ pub fn attach_in(
     Connection { tx }
 }
 
+/// Waits while paused, telling events, until told to carry on (true) or
+/// to close, keeping the size asked for; the meter counts the pause.
+fn held(
+    rx: &Receiver<Command>,
+    events: &impl Fn(Event) -> bool,
+    size: &mut (u16, u16),
+    meter: Option<&crate::netstats::Meter>,
+) -> bool {
+    if !events(Event::Paused) {
+        return false;
+    }
+    if let Some(m) = meter {
+        m.paused(true);
+    }
+    let on = loop {
+        match rx.recv() {
+            Ok(Command::Unpause) => break true,
+            Ok(Command::Close) | Err(_) => break false,
+            Ok(Command::Resize(c, r) | Command::Prefer(c, r)) => *size = (c, r),
+            Ok(_) => {}
+        }
+    };
+    if let Some(m) = meter {
+        m.paused(false);
+    }
+    on && events(Event::Redialling)
+}
+
 /// Runs a connection, taking it up again over the wire each time it is
-/// lost while it can be: none once it has ended for good, or why it was
-/// lost when it cannot be taken up again.
+/// lost while it can be, until it ends for good, is paused, or is lost
+/// and cannot be taken up again.
 fn carry(
     wire: &mut Wire,
     rx: &Receiver<Command>,
@@ -214,11 +275,12 @@ fn carry(
     read: &mut Read,
     size: &mut (u16, u16),
     wait: &mut Duration,
-) -> Result<Option<String>, ConnectError> {
+) -> Result<Carried, ConnectError> {
     let mut attached = false;
     loop {
         let why = match run(wire, rx, events, read, size, attached)? {
-            End::Done => return Ok(None),
+            End::Done => return Ok(Carried::Done),
+            End::Paused => return Ok(Carried::Paused),
             End::Lost { attached: a, why } => {
                 attached = a;
                 if a {
@@ -228,7 +290,7 @@ fn carry(
             }
         };
         if !wire.resumable() {
-            return Ok(Some(why));
+            return Ok(Carried::Lost(why));
         }
         // Taken up again, as often as it may be, until the server says
         // the session is gone.
@@ -238,12 +300,16 @@ fn carry(
                 why: why.clone(),
                 retry_in: *wait,
             }) {
-                return Ok(None);
+                return Ok(Carried::Done);
             }
             let woke = pause(*wait, rx, size, Some(wire));
+            if woke == Woke::Paused {
+                wire.close();
+                return Ok(Carried::Paused);
+            }
             if woke == Woke::Closed || !events(Event::Redialling) {
                 wire.close();
-                return Ok(None);
+                return Ok(Carried::Done);
             }
             *wait = match woke {
                 Woke::Retry => RETRY_FIRST,
@@ -254,7 +320,7 @@ fn carry(
                     *wait = RETRY_FIRST;
                     if !events(Event::Resumed) {
                         wire.close();
-                        return Ok(None);
+                        return Ok(Carried::Done);
                     }
                     break;
                 }
@@ -262,7 +328,7 @@ fn carry(
                 // Gone: attached afresh, at once.
                 Err(_) => {
                     *wait = RETRY_FIRST;
-                    return Ok(Some(why));
+                    return Ok(Carried::Lost(why));
                 }
             }
         }
@@ -274,6 +340,7 @@ fn carry(
 enum Woke {
     Elapsed,
     Retry,
+    Paused,
     Closed,
 }
 
@@ -295,6 +362,7 @@ fn pause(
         }
         let c = match rx.recv_timeout(left) {
             Ok(Command::Retry) => return Woke::Retry,
+            Ok(Command::Pause) => return Woke::Paused,
             Ok(Command::Close) | Err(RecvTimeoutError::Disconnected) => return Woke::Closed,
             Err(RecvTimeoutError::Timeout) => return Woke::Elapsed,
             Ok(c) => c,
@@ -348,7 +416,11 @@ fn run(
         // What is to be sent first, then what has come.
         loop {
             let c = match rx.try_recv() {
-                Ok(Command::Retry) => continue,
+                Ok(Command::Retry | Command::Unpause) => continue,
+                Ok(Command::Pause) => {
+                    wire.close();
+                    return Ok(End::Paused);
+                }
                 Ok(Command::Close) | Err(TryRecvError::Disconnected) => {
                     wire.close();
                     return Ok(End::Done);
@@ -444,7 +516,7 @@ fn send(wire: &mut Wire, c: Command, size: &mut (u16, u16)) -> Result<(), String
         Command::Input(b) => (b'i', b),
         Command::Resize(c, r) => (b'r', sized((c, r), size)),
         Command::Prefer(c, r) => (b'p', sized((c, r), size)),
-        Command::Retry | Command::Close => return Ok(()),
+        Command::Retry | Command::Pause | Command::Unpause | Command::Close => return Ok(()),
     };
     let mut b = Vec::with_capacity(payload.len() + 1);
     b.push(typ);

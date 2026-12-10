@@ -1022,6 +1022,52 @@ impl EnvTab {
         cx.notify();
     }
 
+    /// Tells its terminals and desktops whether each is in front of the
+    /// person, front saying whether the tab itself is: the Terminal
+    /// window's shown session while the window is open, and each editor
+    /// group's shown tab. Out of sight, a terminal pauses in Low Data Mode
+    /// and a desktop is sent no frames.
+    pub fn sweep(&mut self, front: bool, cx: &mut Context<Self>) {
+        let mut shown = std::collections::HashSet::new();
+        if front {
+            if self.is_open(Tool::Terminal)
+                && let Some(v) = self.active_terminal()
+            {
+                shown.insert(v.entity_id());
+            }
+            if let Some(t) = self.file.and_then(|i| self.files.get(i)) {
+                shown.insert(t.entity_id());
+            }
+            if let Some(g) = &self.other
+                && let Some(t) = g.file.and_then(|i| g.files.get(i))
+            {
+                shown.insert(t.entity_id());
+            }
+        }
+        let others = self.other.iter().flat_map(|g| g.files.iter());
+        let tabs: Vec<Tab> = self.files.iter().chain(others).cloned().collect();
+        let mut terminals: Vec<Entity<TerminalView>> = self
+            .terms
+            .tabs
+            .iter()
+            .filter_map(|t| t.view.clone())
+            .collect();
+        for t in &tabs {
+            match t {
+                Tab::Term(v) if !terminals.contains(v) => terminals.push(v.clone()),
+                Tab::Desktop(d) => {
+                    let s = shown.contains(&d.entity_id());
+                    d.update(cx, |d, _| d.in_sight(s));
+                }
+                _ => {}
+            }
+        }
+        for v in terminals {
+            let s = shown.contains(&v.entity_id());
+            v.update(cx, |v, cx| v.in_sight(s, cx));
+        }
+    }
+
     /// The terminal shown in the Terminal window, if any.
     pub fn active_terminal(&self) -> Option<Entity<TerminalView>> {
         self.terms
@@ -5408,6 +5454,14 @@ impl EnvTab {
                 } else {
                     format!("{who}: {}", s.message)
                 }
+            });
+            // Paused out of sight in Low Data Mode, the tab says so.
+            let said = said.or_else(|| {
+                let paused = tab
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| *v.read(cx).state() == termview::State::Paused);
+                paused.then(|| "Paused: Low Data Mode".to_string())
             });
             let hover = screen_bg;
             let accent = p.accent;

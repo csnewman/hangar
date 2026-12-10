@@ -21,7 +21,7 @@
 //! SNAPSHOT_PREFS=JSON sets settings over the copy of the user's, objects
 //! merged ({"terminal": {"theme_light": "Nord"}});
 //! SNAPSHOT_SETTINGS=page opens Settings at a page (appearance, keymap,
-//! editor, terminal, notifications, places, linked, packs, or account,
+//! editor, terminal, notifications, network, places, linked, packs, or account,
 //! templates, place-packs, teams, images, users, workers, audit and browser
 //! for the first place);
 //! SNAPSHOT_ENV_SETTINGS=page opens the opened environment's settings at a
@@ -233,6 +233,7 @@ fn main() {
                             "editor" => Page::Editor,
                             "terminal" => Page::Terminal,
                             "notifications" => Page::Notifications,
+                            "network" => Page::Network,
                             "places" => Page::Places,
                             "linked" => Page::Linked,
                             "packs" => Page::Packs,

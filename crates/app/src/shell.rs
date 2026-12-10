@@ -36,6 +36,10 @@ use crate::ui::{button, chip, dot, mark, primary, spark};
 /// ("3m") keep up.
 const TICK: Duration = Duration::from_secs(30);
 
+/// How often each tab is told what of it is in front of the person
+/// (EnvTab::sweep).
+const SWEEP: Duration = Duration::from_secs(5);
+
 /// The narrowest a card on Home may be.
 const CARD_MIN: f32 = 230.;
 
@@ -198,6 +202,15 @@ impl Shell {
             }
         })
         .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SWEEP).await;
+                if this.update(cx, |s, cx| s.sweep(cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
         let empty = places.read(cx).list().is_empty();
         let list_query = cx.new(|cx| {
             gpui_component::input::InputState::new(window, cx).placeholder("Search environments")
@@ -354,6 +367,14 @@ impl Shell {
         self.remember(cx);
         self.tell_seen(window, cx);
         cx.notify();
+    }
+
+    /// Tells each tab whether it is the one in front.
+    fn sweep(&mut self, cx: &mut Context<Self>) {
+        let front = self.active.filter(|_| self.adding.is_none());
+        for (i, v) in self.views.iter().enumerate() {
+            v.update(cx, |t, cx| t.sweep(front == Some(i), cx));
+        }
     }
 
     /// The places the window shows.

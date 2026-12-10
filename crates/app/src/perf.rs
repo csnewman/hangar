@@ -21,7 +21,8 @@ use crate::docker::bytes;
 use crate::gitlog::chip;
 use crate::palette::{self, Palette};
 
-/// How often what it uses and its processes are read while shown.
+/// How often what it uses and its processes are read while shown; less
+/// often in Low Data Mode (lowdata::every).
 const POLL: Duration = Duration::from_secs(2);
 /// How many readings the charts keep: two minutes of them.
 pub const KEPT: usize = 60;
@@ -240,7 +241,9 @@ impl PerformanceView {
                 if read.is_err() {
                     return;
                 }
-                cx.background_executor().timer(POLL).await;
+                cx.background_executor()
+                    .timer(crate::lowdata::every(POLL))
+                    .await;
             }
         })
         .detach();

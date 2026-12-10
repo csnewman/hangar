@@ -31,9 +31,20 @@ pub fn rating(ms: f64) -> (Tone, &'static str) {
     }
 }
 
-/// Times the workspace's connection every few seconds while it is up,
-/// handing each time, in milliseconds, to took: None while it is not up or
-/// the request fails. Ends when the view it reports to goes.
+/// How often the way is timed: less often in Low Data Mode.
+pub fn every() -> Duration {
+    if crate::lowdata::on() {
+        crate::lowdata::LATENCY_EVERY
+    } else {
+        EVERY
+    }
+}
+
+/// Times the workspace's connection every few seconds while it is up
+/// (every()), handing each time, in milliseconds, to took: None while it
+/// is not up or the request fails. In Low Data Mode it is not timed while
+/// the app is in the background, once a time has been taken. Ends when the
+/// view it reports to goes.
 pub fn watch<V: 'static>(
     workspace: Entity<Workspace>,
     view: WeakEntity<V>,
@@ -41,7 +52,20 @@ pub fn watch<V: 'static>(
     cx: &mut App,
 ) -> Task<()> {
     cx.spawn(async move |cx: &mut AsyncApp| {
+        // When it was last timed, and whether a time has been taken.
+        let mut timed: Option<Instant> = None;
+        let mut taken = false;
         loop {
+            let low = crate::lowdata::on();
+            let behind = low && cx.update(|cx| cx.active_window().is_none());
+            // Looked at every EVERY, timed once every() has gone by; in
+            // the background too until a time is taken, so there is one to
+            // show.
+            let due = timed.is_none_or(|t| t.elapsed() + EVERY / 2 >= every());
+            if (behind && taken) || !due {
+                cx.background_executor().timer(EVERY).await;
+                continue;
+            }
             let code = workspace.read_with(cx, |w, _| {
                 matches!(w.state(), State::Ready)
                     .then(|| w.primary())
@@ -50,6 +74,9 @@ pub fn watch<V: 'static>(
             let ms = match code {
                 Some(code) => {
                     let start = Instant::now();
+                    // A ping sent: until the connection is up, it is looked
+                    // at every EVERY.
+                    timed = Some(start);
                     let call = code.call("ping", json!({}));
                     let limit = cx.background_executor().timer(PATIENCE);
                     within(limit, call)
@@ -59,6 +86,7 @@ pub fn watch<V: 'static>(
                 }
                 None => None,
             };
+            taken |= ms.is_some();
             if view.update(cx, |v, cx| took(v, ms, cx)).is_err() {
                 return;
             }

@@ -35,6 +35,9 @@ pub struct Values {
     /// the mouse moves.
     pub hide_pointer: bool,
     pub notify: Notify,
+    /// Whether the app spends less of the network on what is not in front
+    /// of the person (lowdata.rs).
+    pub low_data: LowData,
 }
 
 impl Default for Values {
@@ -52,6 +55,7 @@ impl Default for Values {
             terminal: Terminal::default(),
             hide_pointer: true,
             notify: Notify::default(),
+            low_data: LowData::default(),
         }
     }
 }
@@ -243,6 +247,17 @@ pub enum TerminalEmulator {
     Alacritty,
 }
 
+/// Low Data Mode: on while this Mac's network asks it (Automatic), always,
+/// or never.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LowData {
+    #[default]
+    Automatic,
+    On,
+    Off,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeChoice {
@@ -430,8 +445,9 @@ impl Settings {
 }
 
 /// What the settings change in the app as a whole: whether typing hides the
-/// pointer.
+/// pointer, and Low Data Mode's choice.
 fn follow(cx: &mut App) {
+    crate::lowdata::choose(Settings::get(cx).low_data);
     cx.set_cursor_hide_mode(if Settings::get(cx).hide_pointer {
         gpui::CursorHideMode::OnTypingAndAction
     } else {

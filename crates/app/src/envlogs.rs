@@ -43,7 +43,8 @@ pub const LOGS: [(&str, &str, &str); 5] = [
     ),
 ];
 
-/// How often a log is read on from where it was.
+/// How often a log is read on from where it was; less often in Low Data
+/// Mode (lowdata::every).
 const POLL: Duration = Duration::from_secs(2);
 
 pub struct LogsView {
@@ -66,7 +67,9 @@ impl LogsView {
     pub fn new(client: Client, env: &str, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             loop {
-                cx.background_executor().timer(POLL).await;
+                cx.background_executor()
+                    .timer(crate::lowdata::every(POLL))
+                    .await;
                 let alive = this.update(cx, |v, cx| {
                     if !v.paused {
                         v.read(cx)

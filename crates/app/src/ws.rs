@@ -585,6 +585,11 @@ impl Wire {
         self.write_kept().map_err(ConnectError::Unreachable)
     }
 
+    /// What the socket's carrying is counted into.
+    pub fn meter(&self) -> Option<&Arc<Meter>> {
+        self.meter.as_ref()
+    }
+
     /// Ends the socket for good, telling the server.
     pub fn close(&mut self) {
         if self.session.is_some() {

@@ -20,7 +20,7 @@ use crate::palette::{self, Palette};
 use crate::workspace::Workspace;
 
 /// How often an open panel reads the server again: its log and messages
-/// move.
+/// move. Less often in Low Data Mode (lowdata::every).
 const EVERY: Duration = Duration::from_secs(2);
 
 /// The most of a server's log the panel shows, its last lines.
@@ -229,7 +229,9 @@ impl LspPanel {
                 {
                     return;
                 }
-                cx.background_executor().timer(EVERY).await;
+                cx.background_executor()
+                    .timer(crate::lowdata::every(EVERY))
+                    .await;
             }
         });
         let mut panel = LspPanel {
